@@ -4,19 +4,40 @@
   "summary": "CPU scalar reference autograd (add/mul/scale/sum/dot/matmul) verified by finite-difference gradchecks; bit-exact checkpoint resume; no acceleration.",
   "domain": "math-data",
   "use_when": "Train or gradient-check small models on the CPU reference backend with exact, resumable optimizer and RNG state.",
-  "keywords": ["nn", "autograd", "backward", "optimizer", "sgd", "adamw", "gradient-clipping", "checkpoint", "rng"],
-  "latest": "",
-  "versions": {},
+  "keywords": [
+    "nn",
+    "autograd",
+    "backward",
+    "optimizer",
+    "sgd",
+    "adamw",
+    "gradient-clipping",
+    "checkpoint",
+    "rng"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_nn/releases/download/v0.1.0/tigr_nn-v0.1.0.zip",
+      "sha256": "0d3536cb62fcc044e9920187d60bf20363b4379016efe2298ed1ac1e783bb0b9",
+      "date": "2026-12-21",
+      "dependencies": {
+        "tigr_tensor": "v0.1.0",
+        "tigr_compute": "v0.1.0"
+      },
+      "toolchain": "DaoMai 0.2.36",
+      "baseline_commit": "7f6cb5bff592b091ecede6db08c3596f4bc03de7"
+    }
+  },
   "imports": [
     "nn"
-  ],
-  "dependencies": [
-    "tigr_tensor",
-    "tigr_compute"
   ],
   "local_source_revisions": {
     "tigr_tensor": "01f3e3e64c05183d729beeefa89dfefe73f54f2a",
     "tigr_compute": "b13ec6f401e4e75c2c034d97be1b844316a8a515"
   },
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
