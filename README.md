@@ -29,7 +29,7 @@ Status: local preview, not released. Import name: `nn`. Depends on `tigr_tensor`
 `tigr_compute`; neither imports `nn`.
 
 The local source baseline uses `tigr_tensor@01f3e3e64c05183d729beeefa89dfefe73f54f2a`
-and `tigr_compute@04e328556b36cee8d2b8b15e2cfcba824e2d502e`. Plan outputs use
+and `tigr_compute@b13ec6f401e4e75c2c034d97be1b844316a8a515`. Plan outputs use
 the public `tensor_snapshot` API and keep a single tensor lifetime. Use the
 pinned checkouts via `--path` until verified release packages are available.
 
@@ -72,12 +72,11 @@ main()
 
 ```
 daomai run --strict --no-cache --path . --path ..\tigr_tensor --path ..\tigr_compute tests/test_nn.tg
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -RuntimeRoot ..\Tigr\compiler -LinuxDistro Debian -SkipArm
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -RuntimeRoot ..\Tigr\compiler -LinuxDistro Debian
 ```
 
 `run_tests.ps1` runs the interpreter suite, a strict native Windows x64 build
 that emits gradient claims with its own SHA-256, and a memory gate that compares
 live blocks after 10 and 1,000 training steps. `-LinuxDistro` enables strict
-Linux x64 execution in the specified WSL distro. The pinned compute baseline
-currently hits an Android exception-lowering error in DaoMai 0.2.36. `-SkipArm`
-runs the x64 gates independently.
+Linux x64 execution in the specified WSL distro. Android ARM64 and ARMv7 are
+build-only gates. `-SkipArm` runs the x64 gates independently.
