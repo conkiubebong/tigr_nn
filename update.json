@@ -14,5 +14,9 @@
     "tigr_tensor",
     "tigr_compute"
   ],
+  "local_source_revisions": {
+    "tigr_tensor": "01f3e3e64c05183d729beeefa89dfefe73f54f2a",
+    "tigr_compute": "04e328556b36cee8d2b8b15e2cfcba824e2d502e"
+  },
   "verified_targets": []
 }
