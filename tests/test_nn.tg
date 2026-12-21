@@ -1,0 +1,828 @@
+# Conformance tests for nn (tigr_nn). Expected values are hand-derived or computed independently
+# (see F06-nn.md); gradients are checked against central finite differences.
+#   daomai run --path . --path ..\tigr_tensor --path ..\tigr_compute tests/test_nn.tg
+#   native:  test_nn.exe <artifact_sha256> <compiler_commit>   (the harness hashes the exe first)
+import sys
+from tensor import TensorError, live_tensor_count, live_buffer_count
+from compute import Claim, ProbeEvidence, claim_from_probe, validate_claim, json_str
+from nn import ParamSet, Tape, Rng, SGD, AdamW, AdamWConfig
+from nn import clip_grad_norm, clip_grad_value, grad_norm, grads_finite, float_bits
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+# Per gradcheck graph: max abs error seen and pass flag (index = graph id).
+gc_err: list[float] = []
+gc_ok: list[bool] = []
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def check_err(name: str, e: TensorError, code: str, detail: str) -> None:
+    ok: bool = e.code == code and e.detail == detail
+    if not ok:
+        print("  got", e.code, e.detail)
+    check(name, ok)
+
+
+def no_error(name: str) -> None:
+    check(name + " (expected an error, none raised)", False)
+
+
+def near(a: float, b: float, tol: float) -> bool:
+    d: float = a - b
+    if d < 0.0:
+        d = -d
+    return d <= tol
+
+
+def all_near(a: list[float], b: list[float], tol: float) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if not near(a[i], b[i], tol):
+            return False
+    return True
+
+
+def same_bits(a: list[float], b: list[float]) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if float_bits(a[i]) != float_bits(b[i]):
+            return False
+    return True
+
+
+def s1(n: int) -> list[int]:
+    s: list[int] = []
+    s.append(n)
+    return s
+
+
+def s2(m: int, n: int) -> list[int]:
+    s: list[int] = []
+    s.append(m)
+    s.append(n)
+    return s
+
+
+def f2(a: float, b: float) -> list[float]:
+    out: list[float] = []
+    out.append(a)
+    out.append(b)
+    return out
+
+
+def f3(a: float, b: float, c: float) -> list[float]:
+    out: list[float] = f2(a, b)
+    out.append(c)
+    return out
+
+
+def f4(a: float, b: float, c: float, d: float) -> list[float]:
+    out: list[float] = f2(a, b)
+    out.append(c)
+    out.append(d)
+    return out
+
+
+def f6(a: float, b: float, c: float, d: float, e: float, f: float) -> list[float]:
+    out: list[float] = f4(a, b, c, d)
+    out.append(e)
+    out.append(f)
+    return out
+
+
+# ---- try/except helpers (all parameters borrowed; E0390) ----------------
+def backward_err(name: str, tp: Tape, loss: int, ps: ParamSet, code: str, detail: str) -> None:
+    try:
+        tp.backward(loss, ps)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def close_ps_err(name: str, ps: ParamSet, code: str, detail: str) -> None:
+    try:
+        ps.close()
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def param_err(name: str, tp: Tape, ps: ParamSet, i: int, code: str, detail: str) -> None:
+    try:
+        tp.param(ps, i)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def sum_err(name: str, tp: Tape, a: int, code: str, detail: str) -> None:
+    try:
+        tp.sum(a)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def matmul_err(name: str, tp: Tape, a: int, b: int, code: str, detail: str) -> None:
+    try:
+        tp.matmul(a, b)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def load_ps_err(name: str, ps: ParamSet, text: str, code: str, detail: str) -> None:
+    try:
+        ps.load_text(text)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def load_adamw_err(name: str, opt: AdamW, text: str, code: str, detail: str) -> None:
+    try:
+        opt.load_text(text)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def load_rng_err(name: str, r: Rng, text: str, code: str, detail: str) -> None:
+    try:
+        r.load_text(text)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+# ---- hand-derived gradients ---------------------------------------------
+def test_hand() -> None:
+    base: int = live_tensor_count()
+    ps: ParamSet = ParamSet("ps.hand", "f64")
+    ia: int = ps.add("a", s1(3), f3(1.0, -2.0, 0.5))
+    ib: int = ps.add("b", s1(3), f3(4.0, 0.25, -3.0))
+    # loss = sum(a + b) -> d/da = d/db = 1
+    tp: Tape = Tape("tape.hand.add")
+    a: int = tp.param(ps, ia)
+    b: int = tp.param(ps, ib)
+    y: int = tp.add(a, b)
+    s: int = tp.sum(y)
+    lv: float = tp.backward(s, ps)
+    check("add loss", lv == 0.75)
+    ga: list[float] = ps.grad(ia)
+    gb: list[float] = ps.grad(ib)
+    check("add grad a", all_near(ga, f3(1.0, 1.0, 1.0), 0.0))
+    check("add grad b", all_near(gb, f3(1.0, 1.0, 1.0), 0.0))
+    check("backward released every tape tensor before close", tp.open_tensors() == 0)
+    tp.close()
+    # loss = dot(a, b) -> d/da = b, d/db = a; accumulate on top of the previous grads.
+    tp2: Tape = Tape("tape.hand.dot")
+    a2: int = tp2.param(ps, ia)
+    b2: int = tp2.param(ps, ib)
+    d: int = tp2.dot(a2, b2)
+    lv2: float = tp2.backward(d, ps)
+    tp2.close()
+    check("dot loss", lv2 == 4.0 - 0.5 - 1.5)
+    ga2: list[float] = ps.grad(ia)
+    gb2: list[float] = ps.grad(ib)
+    check("grads accumulate across backward calls (a)", all_near(ga2, f3(5.0, 1.25, -2.0), 0.0))
+    check("grads accumulate across backward calls (b)", all_near(gb2, f3(2.0, -1.0, 1.5), 0.0))
+    ps.zero_grad()
+    # loss = sum(2.5 * a * a) -> 5a (same node used twice by mul)
+    tp3: Tape = Tape("tape.hand.sq")
+    a3: int = tp3.param(ps, ia)
+    sq: int = tp3.mul(a3, a3)
+    sc: int = tp3.scale(sq, 2.5)
+    s3: int = tp3.sum(sc)
+    lv3: float = tp3.backward(s3, ps)
+    tp3.close()
+    check("square loss", lv3 == 2.5 * (1.0 + 4.0 + 0.25))
+    ga3: list[float] = ps.grad(ia)
+    gb3: list[float] = ps.grad(ib)
+    check("x*x grad is 2x (scaled)", all_near(ga3, f3(5.0, -10.0, 2.5), 0.0))
+    check("unused param keeps zero grad", all_near(gb3, f3(0.0, 0.0, 0.0), 0.0))
+    ps.zero_grad()
+    # mse([a0, a1, a2], b) = mean((a - b)^2): grad = 2 (a - b) / 3
+    tp4: Tape = Tape("tape.hand.mse")
+    a4: int = tp4.param(ps, ia)
+    t4: int = tp4.constant("f64", s1(3), f3(0.0, -2.0, 1.5))
+    m4: int = tp4.mse(a4, t4)
+    lv4: float = tp4.backward(m4, ps)
+    tp4.close()
+    check("mse loss", near(lv4, (1.0 + 0.0 + 1.0) / 3.0, 1.0e-15))
+    ga4: list[float] = ps.grad(ia)
+    check("mse grad", all_near(ga4, f3(2.0 / 3.0, 0.0, -2.0 / 3.0), 1.0e-15))
+    ps.close()
+    check("hand tests leave no open tensors", live_tensor_count() == base)
+
+
+def test_matmul_hand() -> None:
+    # A = [[1,2,3],[4,5,6]], B = [[1,0],[0,1],[1,1]], C = [[1,2],[3,4]], loss = sum((A@B) * C).
+    # A@B = [[4,5],[10,11]]; loss = 4 + 10 + 30 + 44 = 88.
+    # dA = C @ B^T = [[1,2,3],[3,4,7]]; dB = A^T @ C = [[13,18],[17,24],[21,30]].
+    ps: ParamSet = ParamSet("ps.mm", "f64")
+    ia: int = ps.add("A", s2(2, 3), f6(1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+    ib: int = ps.add("B", s2(3, 2), f6(1.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+    tp: Tape = Tape("tape.mm")
+    a: int = tp.param(ps, ia)
+    b: int = tp.param(ps, ib)
+    c: int = tp.constant("f64", s2(2, 2), f4(1.0, 2.0, 3.0, 4.0))
+    h: int = tp.matmul(a, b)
+    hv: list[float] = tp.value(h)
+    check("matmul forward", all_near(hv, f4(4.0, 5.0, 10.0, 11.0), 0.0))
+    hc: int = tp.mul(h, c)
+    s: int = tp.sum(hc)
+    lv: float = tp.backward(s, ps)
+    tp.close()
+    check("matmul loss", lv == 88.0)
+    ga: list[float] = ps.grad(ia)
+    gb: list[float] = ps.grad(ib)
+    check("matmul dA = C B^T", all_near(ga, f6(1.0, 2.0, 3.0, 3.0, 4.0, 7.0), 0.0))
+    check("matmul dB = A^T C", all_near(gb, f6(13.0, 18.0, 17.0, 24.0, 21.0, 30.0), 0.0))
+    ps.close()
+
+
+# ---- finite-difference gradient check -----------------------------------
+def make_check_params(set_id: str, dtype: str) -> ParamSet:
+    # Dyadic values: exact in f32 and f64, so f32/f64 runs start from identical inputs.
+    ps: ParamSet = ParamSet(set_id, dtype)
+    ps.add("A", s2(2, 3), f6(0.5, -1.0, 0.25, 1.5, 0.75, -0.5))
+    ps.add("W", s2(3, 2), f6(1.0, -0.5, 0.25, 2.0, -1.5, 0.5))
+    ps.add("bias", s2(2, 2), f4(0.125, -0.25, 0.375, 0.0625))
+    ps.add("v", s1(4), f4(0.5, -1.0, 2.0, 0.25))
+    return ps
+
+
+GRAPH_NAMES: str = "add mul scale sum dot matmul composite"
+
+
+def build_graph(tp: Tape, ps: ParamSet, gid: int) -> int:
+    """Return the loss node of check graph gid (see GRAPH_NAMES)."""
+    dt: str = ps.dtype
+    c: int = tp.constant(dt, s2(2, 2), f4(0.5, -1.25, 2.0, 0.75))
+    t: int = tp.constant(dt, s2(2, 2), f4(1.0, 0.0, -0.5, 2.0))
+    k: int = tp.constant(dt, s1(4), f4(1.5, -0.5, 0.25, 2.0))
+    if gid == 0:
+        bias: int = tp.param(ps, 2)
+        ab: int = tp.add(bias, c)
+        ab2: int = tp.add(ab, bias)
+        return tp.dot(ab2, t)
+    if gid == 1:
+        bias1: int = tp.param(ps, 2)
+        bb: int = tp.mul(bias1, bias1)
+        bbb: int = tp.mul(bb, bias1)
+        bc: int = tp.mul(bbb, c)
+        return tp.sum(bc)
+    if gid == 2:
+        v2: int = tp.param(ps, 3)
+        sv: int = tp.scale(v2, -0.7)
+        sv2: int = tp.mul(sv, v2)
+        return tp.dot(sv2, k)
+    if gid == 3:
+        v3: int = tp.param(ps, 3)
+        sm: int = tp.sum(v3)
+        return tp.mul(sm, sm)
+    if gid == 4:
+        v4: int = tp.param(ps, 3)
+        vk: int = tp.mul(v4, k)
+        return tp.dot(v4, vk)
+    if gid == 5:
+        a5: int = tp.param(ps, 0)
+        w5: int = tp.param(ps, 1)
+        h5: int = tp.matmul(a5, w5)
+        h5s: int = tp.mul(h5, h5)
+        hc5: int = tp.mul(h5s, c)
+        return tp.sum(hc5)
+    a: int = tp.param(ps, 0)
+    w: int = tp.param(ps, 1)
+    bias6: int = tp.param(ps, 2)
+    v: int = tp.param(ps, 3)
+    h: int = tp.matmul(a, w)
+    z: int = tp.add(h, bias6)
+    q: int = tp.mul(z, z)
+    qc: int = tp.mul(q, c)
+    l1: int = tp.sum(qc)
+    vk6: int = tp.mul(v, k)
+    l2: int = tp.dot(v, vk6)
+    l2s: int = tp.scale(l2, -0.3)
+    l3: int = tp.mse(z, t)
+    s: int = tp.add(l1, l2s)
+    return tp.add(s, l3)
+
+
+def eval_loss(ps: ParamSet, gid: int) -> float:
+    tp: Tape = Tape("tape.eval")
+    loss: int = build_graph(tp, ps, gid)
+    vals: list[float] = tp.value(loss)
+    tp.close()
+    return vals[0]
+
+
+def analytic(ps: ParamSet, gid: int) -> float:
+    ps.zero_grad()
+    tp: Tape = Tape("tape.grad")
+    loss: int = build_graph(tp, ps, gid)
+    lv: float = tp.backward(loss, ps)
+    tp.close()
+    return lv
+
+
+def gradcheck(ps: ParamSet, gid: int, h: float, atol: float, rtol: float) -> None:
+    """Central differences on every element of every parameter vs the tape's gradient."""
+    analytic(ps, gid)
+    worst: float = 0.0
+    ok: bool = True
+    for i in range(ps.count()):
+        g: list[float] = ps.grad(i)
+        vals: list[float] = ps.get(i)
+        for e in range(len(vals)):
+            orig: float = vals[e]
+            vals[e] = orig + h
+            ps.set(i, vals)
+            lp: float = eval_loss(ps, gid)
+            vals[e] = orig - h
+            ps.set(i, vals)
+            lm: float = eval_loss(ps, gid)
+            vals[e] = orig
+            ps.set(i, vals)
+            num: float = (lp - lm) / (2.0 * h)
+            err: float = g[e] - num
+            if err < 0.0:
+                err = -err
+            if err > worst:
+                worst = err
+            an: float = num
+            if an < 0.0:
+                an = -an
+            if err > atol + rtol * an:
+                ok = False
+                print("  gradcheck mismatch graph", gid, "param", i, "elem", e, "analytic", g[e], "numeric", num)
+    gc_err.append(worst)
+    gc_ok.append(ok)
+
+
+def test_gradcheck() -> None:
+    names: list[str] = GRAPH_NAMES.split(" ")
+    ps: ParamSet = make_check_params("ps.gc64", "f64")
+    for gid in range(7):
+        gradcheck(ps, gid, 0.00001, 0.000001, 0.00001)
+        check("f64 finite-difference gradcheck " + names[gid], gc_ok[gid])
+        print("gradcheck f64", names[gid], "max_abs_err", gc_err[gid])
+    # f32 vs f64 analytic parity on the composite graph (same exact inputs).
+    lv64: float = analytic(ps, 6)
+    ps32: ParamSet = make_check_params("ps.gc32", "f32")
+    lv32: float = analytic(ps32, 6)
+    worst: float = 0.0
+    for i in range(ps.count()):
+        g64: list[float] = ps.grad(i)
+        g32: list[float] = ps32.grad(i)
+        for e in range(len(g64)):
+            d: float = g64[e] - g32[e]
+            if d < 0.0:
+                d = -d
+            mag: float = g64[e]
+            if mag < 0.0:
+                mag = -mag
+            r: float = d / (1.0 + mag)
+            if r > worst:
+                worst = r
+    print("f32 vs f64 composite grad max rel err", worst, "loss64", lv64, "loss32", lv32)
+    check("f32 backward matches f64 within 1e-5 relative", worst <= 0.00001)
+    gc_err.append(worst)
+    gc_ok.append(worst <= 0.00001)
+    ps.close()
+    ps32.close()
+
+
+# ---- optimizers and clipping --------------------------------------------
+def test_sgd() -> None:
+    ps: ParamSet = ParamSet("ps.sgd", "f64")
+    i: int = ps.add("p", s1(2), f2(1.0, 2.0))
+    opt: SGD = SGD(0.1)
+    ps.set_grad(i, f2(0.5, -1.0))
+    check("sgd step applied", opt.step(ps))
+    p1: list[float] = ps.get(i)
+    check("sgd plain: p - lr*g = [0.95, 2.1]", all_near(p1, f2(0.95, 2.1), 1.0e-15))
+    # Momentum 0.9: buf1 = g1, p1 = p0 - 0.1 g1; buf2 = 0.9 g1 + g2 = [0.7, -0.4]; p2 = [0.88, 2.14].
+    ps.set(i, f2(1.0, 2.0))
+    mom: SGD = SGD(0.1, 0.9)
+    ps.set_grad(i, f2(0.5, -1.0))
+    mom.step(ps)
+    ps.set_grad(i, f2(0.25, 0.5))
+    mom.step(ps)
+    p2: list[float] = ps.get(i)
+    check("sgd momentum two steps = [0.88, 2.14]", all_near(p2, f2(0.88, 2.14), 1.0e-15))
+    # Coupled weight decay 0.1: d = g + 0.1 p = [0.6, -0.8]; p = [0.94, 2.08].
+    ps.set(i, f2(1.0, 2.0))
+    wd: SGD = SGD(0.1, 0.0, 0.1)
+    ps.set_grad(i, f2(0.5, -1.0))
+    wd.step(ps)
+    p3: list[float] = ps.get(i)
+    check("sgd weight decay = [0.94, 2.08]", all_near(p3, f2(0.94, 2.08), 1.0e-15))
+    ps.close()
+
+
+def nan_value() -> float:
+    big: float = 1.0e308
+    inf: float = big * 10.0
+    return inf - inf
+
+
+def test_adamw() -> None:
+    ps: ParamSet = ParamSet("ps.adamw", "f64")
+    i: int = ps.add("p", s1(2), f2(1.0, -0.5))
+    cfg: AdamWConfig = AdamWConfig(0.1, 0.9, 0.999, 0.00000001, 0.01)
+    opt: AdamW = AdamW(cfg)
+    # Step 1 by hand: p = 0.999 - (0.1/0.1) * 0.05 / (0.5 + 1e-8) = 0.899000002 (p0).
+    ps.set_grad(i, f2(0.5, -0.25))
+    check("adamw step 1 applied", opt.step(ps))
+    p1: list[float] = ps.get(i)
+    check("adamw step 1 p0 = 0.899000002 (hand)", near(p1[0], 0.899000002, 1.0e-12))
+    check("adamw step 1 p1 = -0.39950000399999985 (reference)", near(p1[1], -0.39950000399999985, 1.0e-12))
+    ps.set_grad(i, f2(-0.1, 0.3))
+    opt.step(ps)
+    p2: list[float] = ps.get(i)
+    # Independent reference: the same PyTorch formula in IEEE double (PowerShell, F06-nn.md section 4).
+    check("adamw step 2 p0 = 0.84699839569732382", near(p2[0], 0.84699839569732382, 1.0e-12))
+    check("adamw step 2 p1 = -0.413394976543747", near(p2[1], -0.413394976543747, 1.0e-12))
+    print("adamw p after 2 steps", p2[0], p2[1])
+    check("adamw step counter", opt.steps == 2)
+    # Decoupled decay on a fresh optimizer with a zero gradient: m = v = 0, so only p *= 1 - lr*wd remains.
+    ps.set(i, f2(2.0, -4.0))
+    cfg2: AdamWConfig = AdamWConfig(0.1, 0.9, 0.999, 0.00000001, 0.5)
+    fresh: AdamW = AdamW(cfg2)
+    ps.set_grad(i, f2(0.0, 0.0))
+    fresh.step(ps)
+    pd: list[float] = ps.get(i)
+    check("adamw decoupled decay on zero grad: p * (1 - 0.05)", all_near(pd, f2(1.9, -3.8), 1.0e-15))
+    # Non-finite gradient: the update is refused and nothing changes.
+    before: list[float] = ps.get(i)
+    ps.set_grad(i, f2(nan_value(), 1.0))
+    check("grads_finite detects NaN", not grads_finite(ps))
+    check("adamw refuses a NaN gradient", not fresh.step(ps))
+    after: list[float] = ps.get(i)
+    check("params unchanged after refused step", same_bits(before, after))
+    check("refused step counted as skipped", fresh.skipped == 1 and fresh.steps == 1)
+    ps.close()
+
+
+def test_clip() -> None:
+    ps: ParamSet = ParamSet("ps.clip", "f64")
+    i: int = ps.add("a", s1(2), f2(0.0, 0.0))
+    zero1: list[float] = []
+    zero1.append(0.0)
+    j: int = ps.add("b", s1(1), zero1)
+    ps.set_grad(i, f2(3.0, 0.0))
+    one4: list[float] = []
+    one4.append(4.0)
+    ps.set_grad(j, one4)
+    n0: float = grad_norm(ps)
+    check("global grad norm over two params = 5", n0 == 5.0)
+    nrm: float = clip_grad_norm(ps, 1.0)
+    check("clip_grad_norm returns the pre-clip norm", nrm == 5.0)
+    ga: list[float] = ps.grad(i)
+    gb: list[float] = ps.grad(j)
+    # factor = 1 / (5 + 1e-6) (PyTorch formula); 3*factor and 4*factor computed independently.
+    check("clip by norm scales every grad", near(ga[0], 0.599999880000024, 1.0e-15) and near(gb[0], 0.799999840000032, 1.0e-15))
+    n1: float = grad_norm(ps)
+    check("clipped norm is just below max_norm", n1 < 1.0 and n1 > 0.999999)
+    before: list[float] = ps.grad(i)
+    n2: float = clip_grad_norm(ps, 10.0)
+    after: list[float] = ps.grad(i)
+    check("norm below max leaves grads unchanged", same_bits(before, after) and n2 < 1.0)
+    ps.set_grad(i, f2(3.0, -0.5))
+    big: list[float] = []
+    big.append(-4.0)
+    ps.set_grad(j, big)
+    changed: int = clip_grad_value(ps, 1.0)
+    gv: list[float] = ps.grad(i)
+    gw: list[float] = ps.grad(j)
+    check("clip by value clamps to [-1, 1]", all_near(gv, f2(1.0, -0.5), 0.0) and gw[0] == -1.0 and changed == 2)
+    ps.close()
+
+
+# ---- RNG ----------------------------------------------------------------
+def test_rng() -> None:
+    r1: Rng = Rng(12345)
+    r2: Rng = Rng(12345)
+    r3: Rng = Rng(12346)
+    same: bool = True
+    differs: bool = False
+    for i in range(50):
+        x: int = r1.next_u32()
+        y: int = r2.next_u32()
+        z: int = r3.next_u32()
+        if x != y:
+            same = False
+        if x != z:
+            differs = True
+    check("same seed, same sequence", same)
+    check("different seed, different sequence", differs)
+    inrange: bool = True
+    for k in range(200):
+        u: float = r1.uniform()
+        if u < 0.0 or u >= 1.0:
+            inrange = False
+        b: int = r1.below(7)
+        if b < 0 or b >= 7:
+            inrange = False
+    check("uniform in [0,1) and below(7) in range", inrange)
+    # Known answer: xoshiro128** from state {1,2,3,4} gives 11520, 0, 5927040, 70819200.
+    kat: Rng = Rng(0)
+    kat.load_text("tann.nn.rng.xoshiro128ss/1\nstate=1,2,3,4\ndraws=0")
+    k1: int = kat.next_u32()
+    k2: int = kat.next_u32()
+    k3: int = kat.next_u32()
+    k4: int = kat.next_u32()
+    check("xoshiro128** known-answer vector", k1 == 11520 and k2 == 0 and k3 == 5927040 and k4 == 70819200)
+    # Checkpoint mid-stream, continue both, compare.
+    a: Rng = Rng(777)
+    for s in range(13):
+        a.uniform()
+    saved: str = a.state_text()
+    want: list[float] = []
+    for s2_ in range(20):
+        want.append(a.uniform())
+    b2: Rng = Rng(1)
+    b2.load_text(saved)
+    got: list[float] = []
+    for s3 in range(20):
+        got.append(b2.uniform())
+    check("rng resumed from state_text draws the same sequence", same_bits(want, got))
+    check("rng draw counter restored", b2.draws == a.draws)
+    bad: Rng = Rng(1)
+    load_rng_err("rng rejects wrong schema", bad, "tann.nn.rng.other/1\nstate=1,2,3,4\ndraws=0", "MALFORMED", "checkpoint.schema")
+    load_rng_err("rng rejects all-zero state", bad, "tann.nn.rng.xoshiro128ss/1\nstate=0,0,0,0\ndraws=0", "MALFORMED", "checkpoint.rng_state")
+
+
+# ---- training fixture and checkpoint resume ------------------------------
+def w_true() -> list[float]:
+    return f6(1.0, -2.0, 0.5, 1.0, -1.0, 0.25)
+
+
+def make_model(set_id: str, rng: Rng) -> ParamSet:
+    ps: ParamSet = ParamSet(set_id, "f32")
+    w0: list[float] = []
+    for i in range(6):
+        w0.append(rng.uniform_range(-0.5, 0.5))
+    ps.add("W", s2(3, 2), w0)
+    b0: list[float] = []
+    for j in range(8):
+        b0.append(0.0)
+    ps.add("B", s2(4, 2), b0)
+    return ps
+
+
+def train_step(ps: ParamSet, rng: Rng, step: int) -> float:
+    """One forward/backward on a fresh RNG-drawn batch; leaves gradients in ps; returns the loss."""
+    xs: list[float] = []
+    for i in range(12):
+        xs.append(rng.uniform_range(-1.0, 1.0))
+    wt: list[float] = w_true()
+    ys: list[float] = []
+    for r in range(4):
+        for c in range(2):
+            acc: float = 0.0
+            for k in range(3):
+                acc = acc + xs[r * 3 + k] * wt[k * 2 + c]
+            ys.append(acc)
+    ps.zero_grad()
+    tp: Tape = Tape("tape.train")
+    x: int = tp.constant("f32", s2(4, 3), xs)
+    y: int = tp.constant("f32", s2(4, 2), ys)
+    w: int = tp.param(ps, 0)
+    b: int = tp.param(ps, 1)
+    h: int = tp.matmul(x, w)
+    pred: int = tp.add(h, b)
+    loss: int = tp.mse(pred, y)
+    lv: float = tp.backward(loss, ps)
+    tp.close()
+    return lv
+
+
+def train_adamw(ps: ParamSet, opt: AdamW, rng: Rng, steps: int, losses: list[float]) -> None:
+    for s in range(steps):
+        lv: float = train_step(ps, rng, s)
+        clip_grad_norm(ps, 1.0)
+        opt.step(ps)
+        losses.append(lv)
+
+
+def train_sgd(ps: ParamSet, opt: SGD, rng: Rng, steps: int, losses: list[float]) -> None:
+    for s in range(steps):
+        lv: float = train_step(ps, rng, s)
+        clip_grad_norm(ps, 1.0)
+        opt.step(ps)
+        losses.append(lv)
+
+
+def params_flat(ps: ParamSet) -> list[float]:
+    out: list[float] = []
+    for i in range(ps.count()):
+        v: list[float] = ps.get(i)
+        for x in v:
+            out.append(x)
+    return out
+
+
+def test_resume_adamw() -> None:
+    total: int = 12
+    cut: int = 5
+    # Uninterrupted reference run.
+    rng_a: Rng = Rng(42)
+    ps_a: ParamSet = make_model("ps.run_a", rng_a)
+    cfg_a: AdamWConfig = AdamWConfig(0.05, 0.9, 0.999, 0.00000001, 0.01)
+    opt_a: AdamW = AdamW(cfg_a)
+    loss_a: list[float] = []
+    train_adamw(ps_a, opt_a, rng_a, total, loss_a)
+    final_a: list[float] = params_flat(ps_a)
+    print("adamw losses first", loss_a[0], "last", loss_a[total - 1])
+    check("training loss decreases (fixture)", loss_a[total - 1] < loss_a[0] * 0.5)
+    # Interrupted run: train cut steps, checkpoint, drop everything, rebuild, resume.
+    rng_b: Rng = Rng(42)
+    ps_b: ParamSet = make_model("ps.run_b", rng_b)
+    cfg_b: AdamWConfig = AdamWConfig(0.05, 0.9, 0.999, 0.00000001, 0.01)
+    opt_b: AdamW = AdamW(cfg_b)
+    loss_b: list[float] = []
+    train_adamw(ps_b, opt_b, rng_b, cut, loss_b)
+    ck_params: str = ps_b.state_text()
+    ck_opt: str = opt_b.state_text()
+    ck_rng: str = rng_b.state_text()
+    ps_b.close()
+    # Fresh objects with a different seed: everything must come from the checkpoint text.
+    rng_c: Rng = Rng(999)
+    ps_c: ParamSet = make_model("ps.run_c", rng_c)
+    cfg_c: AdamWConfig = AdamWConfig(0.05, 0.9, 0.999, 0.00000001, 0.01)
+    opt_c: AdamW = AdamW(cfg_c)
+    ps_c.load_text(ck_params)
+    opt_c.load_text(ck_opt)
+    rng_c.load_text(ck_rng)
+    train_adamw(ps_c, opt_c, rng_c, total - cut, loss_b)
+    final_c: list[float] = params_flat(ps_c)
+    check("resumed AdamW losses equal uninterrupted bit for bit", same_bits(loss_a, loss_b))
+    check("resumed AdamW final params equal uninterrupted bit for bit", same_bits(final_a, final_c))
+    check("resumed optimizer step count", opt_c.steps == total)
+    # Negative control: restore params + optimizer but NOT the RNG -> a different trajectory.
+    rng_d: Rng = Rng(42)
+    ps_d: ParamSet = make_model("ps.run_d", rng_d)
+    cfg_d: AdamWConfig = AdamWConfig(0.05, 0.9, 0.999, 0.00000001, 0.01)
+    opt_d: AdamW = AdamW(cfg_d)
+    ps_d.load_text(ck_params)
+    opt_d.load_text(ck_opt)
+    loss_d: list[float] = []
+    train_adamw(ps_d, opt_d, rng_d, total - cut, loss_d)
+    check("control: without the RNG state the trajectory differs", float_bits(loss_d[0]) != float_bits(loss_a[cut]))
+    # Negative control 2: restore params + RNG but not the optimizer moments.
+    rng_e: Rng = Rng(5)
+    ps_e: ParamSet = make_model("ps.run_e", rng_e)
+    cfg_e: AdamWConfig = AdamWConfig(0.05, 0.9, 0.999, 0.00000001, 0.01)
+    opt_e: AdamW = AdamW(cfg_e)
+    ps_e.load_text(ck_params)
+    rng_e.load_text(ck_rng)
+    loss_e: list[float] = []
+    train_adamw(ps_e, opt_e, rng_e, total - cut, loss_e)
+    fe: list[float] = params_flat(ps_e)
+    check("control: without optimizer state the final params differ", not same_bits(final_a, fe))
+    # Checkpoint validation.
+    cfg_x: AdamWConfig = AdamWConfig(0.06, 0.9, 0.999, 0.00000001, 0.01)
+    opt_x: AdamW = AdamW(cfg_x)
+    load_adamw_err("adamw checkpoint with another lr is rejected", opt_x, ck_opt, "MALFORMED", "checkpoint.config")
+    load_ps_err("params checkpoint with wrong schema is rejected", ps_e, "tann.nn.params/9\ndtype=f32", "MALFORMED", "checkpoint.schema")
+    other: ParamSet = ParamSet("ps.other", "f32")
+    other.add("W", s2(2, 3), f6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    zeros8: list[float] = f4(0.0, 0.0, 0.0, 0.0)
+    for z in range(4):
+        zeros8.append(0.0)
+    other.add("B", s2(4, 2), zeros8)
+    load_ps_err("params checkpoint with another shape is rejected", other, ck_params, "MALFORMED", "checkpoint.shape")
+    ps_a.close()
+    ps_c.close()
+    ps_d.close()
+    ps_e.close()
+    other.close()
+
+
+def test_resume_sgd() -> None:
+    rng_a: Rng = Rng(7)
+    ps_a: ParamSet = make_model("ps.sgd_a", rng_a)
+    opt_a: SGD = SGD(0.05, 0.9, 0.001)
+    loss_a: list[float] = []
+    train_sgd(ps_a, opt_a, rng_a, 8, loss_a)
+    rng_b: Rng = Rng(7)
+    ps_b: ParamSet = make_model("ps.sgd_b", rng_b)
+    opt_b: SGD = SGD(0.05, 0.9, 0.001)
+    loss_b: list[float] = []
+    train_sgd(ps_b, opt_b, rng_b, 3, loss_b)
+    ck_p: str = ps_b.state_text()
+    ck_o: str = opt_b.state_text()
+    ck_r: str = rng_b.state_text()
+    ps_b.close()
+    rng_c: Rng = Rng(1)
+    ps_c: ParamSet = make_model("ps.sgd_c", rng_c)
+    opt_c: SGD = SGD(0.05, 0.9, 0.001)
+    ps_c.load_text(ck_p)
+    opt_c.load_text(ck_o)
+    rng_c.load_text(ck_r)
+    train_sgd(ps_c, opt_c, rng_c, 5, loss_b)
+    fa: list[float] = params_flat(ps_a)
+    fc: list[float] = params_flat(ps_c)
+    check("resumed SGD+momentum equals uninterrupted bit for bit", same_bits(loss_a, loss_b) and same_bits(fa, fc))
+    ps_a.close()
+    ps_c.close()
+
+
+# ---- lifetime -------------------------------------------------------------
+def test_lifetime() -> None:
+    base_t: int = live_tensor_count()
+    base_b: int = live_buffer_count()
+    ps: ParamSet = ParamSet("ps.life", "f64")
+    ps.add("a", s1(2), f2(1.0, 2.0))
+    ps.add("m", s2(2, 2), f4(1.0, 2.0, 3.0, 4.0))
+    tp: Tape = Tape("tape.life")
+    a: int = tp.param(ps, 0)
+    close_ps_err("ParamSet refuses close while a tape holds a parameter view", ps, "RESOURCE_BUSY", "tensor.live_views")
+    m: int = tp.param(ps, 1)
+    v: int = tp.mul(a, a)
+    backward_err("backward on a non-scalar loss", tp, v, ps, "INVALID_INPUT", "tape.loss_shape")
+    matmul_err("matmul on a rank-1 operand", tp, a, m, "INVALID_INPUT", "shape.rank")
+    ps2: ParamSet = ParamSet("ps.life2", "f64")
+    ps2.add("z", s1(2), f2(0.0, 0.0))
+    param_err("a tape takes parameters from one ParamSet", tp, ps2, 0, "INVALID_INPUT", "tape.param_set")
+    param_err("parameter index range", tp, ps, 5, "INVALID_INPUT", "params.index")
+    s: int = tp.sum(v)
+    tp.backward(s, ps)
+    backward_err("second backward on a spent tape", tp, s, ps, "INVALID_INPUT", "tape.consumed")
+    tp.close()
+    tp.close()
+    sum_err("use after close", tp, a, "RESOURCE_CLOSED", "tape.closed")
+    # A tape that is closed without backward also releases everything.
+    tp2: Tape = Tape("tape.life2")
+    p2: int = tp2.param(ps, 1)
+    q2: int = tp2.mul(p2, p2)
+    tp2.sum(q2)
+    check("forward-only tape holds tensors", tp2.open_tensors() > 0)
+    tp2.close()
+    check("forward-only tape releases on close", tp2.open_tensors() == 0)
+    ps.close()
+    ps.close()
+    ps2.close()
+    check("lifetime tests leave no open tensors", live_tensor_count() == base_t)
+    check("lifetime tests leave no open buffers", live_buffer_count() == base_b)
+
+
+def emit_claims(sha: str, commit: str) -> None:
+    ev: ProbeEvidence = ProbeEvidence(sha, commit, "work/discovery/F06-nn.md#gradcheck-windows-x64")
+    names: list[str] = GRAPH_NAMES.split(" ")
+    all_ok: bool = len(gc_ok) == 8
+    for x in gc_ok:
+        all_ok = all_ok and x
+    back: Claim = claim_from_probe(all_ok, ev)
+    validate_claim(back)
+    js: str = "{\"schema\":\"tann.nn.grad_claims/1\",\"backend_id\":\"cpu-scalar-ref\",\"backward\":" + back.to_json() + ",\"ops\":["
+    for g in range(7):
+        c: Claim = claim_from_probe(gc_ok[g], ev)
+        validate_claim(c)
+        if g > 0:
+            js = js + ","
+        js = js + "{\"op\":" + json_str(names[g]) + ",\"dtype\":\"f64\",\"grad\":" + c.to_json() + "}"
+    c32: Claim = claim_from_probe(gc_ok[7], ev)
+    validate_claim(c32)
+    js = js + ",{\"op\":\"composite\",\"dtype\":\"f32\",\"grad\":" + c32.to_json() + "}]}"
+    print("GRAD_CLAIM " + js)
+    check("backward claim is VERIFIED only with artifact evidence", back.verified() == (all_ok and len(sha) > 0 and len(commit) > 0))
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    sha: str = ""
+    commit: str = ""
+    if len(argv) > 2:
+        sha = argv[1]
+        commit = argv[2]
+    test_hand()
+    test_matmul_hand()
+    test_gradcheck()
+    test_sgd()
+    test_adamw()
+    test_clip()
+    test_rng()
+    test_resume_adamw()
+    test_resume_sgd()
+    test_lifetime()
+    emit_claims(sha, commit)
+    print("open_tensors", live_tensor_count(), "open_buffers", live_buffer_count())
+    print("nn tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        sys.exit(1)
+
+
+main()

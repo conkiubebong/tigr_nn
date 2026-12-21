@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""ParamSet: named trainable tensors and their gradient accumulators.
+
+The set owns one value tensor and one same-shape gradient tensor per
+parameter (tigr_tensor owner tensors, `owner_id` = set_id). Callers address
+parameters by index and never hold the TensorDesc snapshots, so liveness is
+always read from tigr_tensor's registry (ADR 0004). Release is explicit:
+`close()` frees every tensor; there is no finalizer. While a Tape holds a
+view of a parameter, closing the set raises RESOURCE_BUSY/tensor.live_views.
+
+In-place writes (zero_grad, grad accumulation, optimizer updates) call
+tigr_tensor kernels / element IO directly: a tigr_compute plan cannot write
+into an existing tensor that is also bound elsewhere (plan.io_alias,
+buffer.rw_overlap), and it has no sqrt or division op."""
+
+from tensor import TensorError, TensorDesc, tensor_empty, from_list_f, to_list_f, fill_f, add, dtype_is_float
+from ._serial import floats_text, text_floats, ints_text, text_ints, field, expect_schema
+
+PARAMS_SCHEMA: str = "tann.nn.params/1"
+
+
+class ParamSet:
+    """Named f32 or f64 parameters with gradients. All parameters share one dtype."""
+
+    set_id: str
+    dtype: str
+    names: list[str]
+    values: list[TensorDesc]
+    grads: list[TensorDesc]
+    state: int
+
+    def __init__(self, set_id: str, dtype: str) -> None:
+        if not dtype_is_float(dtype):
+            raise TensorError("UNSUPPORTED", "op.dtype", "parameters must be f32 or f64")
+        self.set_id = set_id
+        self.dtype = dtype
+        self.names = []
+        self.values = []
+        self.grads = []
+        self.state = 0
+
+    def check_open(self) -> None:
+        """Raise RESOURCE_CLOSED/params.closed after close()."""
+        if self.state != 0:
+            raise TensorError("RESOURCE_CLOSED", "params.closed", "parameter set is closed")
+
+    def _check_index(self, i: int) -> None:
+        self.check_open()
+        if i < 0 or i >= len(self.names):
+            raise TensorError("INVALID_INPUT", "params.index", "parameter index out of range")
+
+    def add(self, name: str, shape: list[int], init: list[float]) -> int:
+        """Add a parameter with initial values (row-major); return its index. Gradient starts at 0."""
+        self.check_open()
+        for nm in self.names:
+            if nm == name:
+                raise TensorError("INVALID_INPUT", "params.duplicate_name", "parameter name already used")
+        v: TensorDesc = tensor_empty(self.dtype, shape, self.set_id)
+        from_list_f(v, init)
+        g: TensorDesc = tensor_empty(self.dtype, shape, self.set_id)
+        self.values.append(v)
+        self.grads.append(g)
+        self.names.append(name)
+        return len(self.names) - 1
+
+    def count(self) -> int:
+        """Return the number of parameters."""
+        return len(self.names)
+
+    def numel(self, i: int) -> int:
+        """Return the element count of parameter i."""
+        self._check_index(i)
+        return self.values[i].elements()
+
+    def total(self) -> int:
+        """Return the element count summed over all parameters."""
+        n: int = 0
+        for i in range(len(self.names)):
+            n = n + self.values[i].elements()
+        return n
+
+    def shape(self, i: int) -> list[int]:
+        """Return a copy of parameter i's shape."""
+        self._check_index(i)
+        out: list[int] = []
+        for d in self.values[i].shape:
+            out.append(d)
+        return out
+
+    def get(self, i: int) -> list[float]:
+        """Return parameter i's values in row-major order."""
+        self._check_index(i)
+        return to_list_f(self.values[i])
+
+    def set(self, i: int, vals: list[float]) -> None:
+        """Overwrite parameter i (rounded to the set's dtype)."""
+        self._check_index(i)
+        from_list_f(self.values[i], vals)
+
+    def grad(self, i: int) -> list[float]:
+        """Return parameter i's accumulated gradient in row-major order."""
+        self._check_index(i)
+        return to_list_f(self.grads[i])
+
+    def set_grad(self, i: int, vals: list[float]) -> None:
+        """Overwrite parameter i's gradient (tests and external reductions)."""
+        self._check_index(i)
+        from_list_f(self.grads[i], vals)
+
+    def zero_grad(self) -> None:
+        """Set every gradient to 0."""
+        self.check_open()
+        for i in range(len(self.names)):
+            fill_f(self.grads[i], 0.0)
+
+    def accumulate(self, i: int, g: TensorDesc) -> None:
+        """grad[i] += g (same dtype and shape), in place through tigr_tensor.add."""
+        self._check_index(i)
+        add(self.grads[i], g, self.grads[i])
+
+    def state_text(self) -> str:
+        """Return names, shapes and exact values (binary64 bit patterns) as checkpoint text."""
+        self.check_open()
+        s: str = PARAMS_SCHEMA + "\ndtype=" + self.dtype + "\ncount=" + str(len(self.names))
+        for i in range(len(self.names)):
+            s = s + "\nname" + str(i) + "=" + self.names[i]
+            s = s + "\nshape" + str(i) + "=" + ints_text(self.values[i].shape)
+            # Bound first: a temporary list argument leaked 2 blocks per call here under --strict (F06 gap).
+            cur: list[float] = to_list_f(self.values[i])
+            s = s + "\nvalue" + str(i) + "=" + floats_text(cur)
+        return s
+
+    def load_text(self, text: str) -> None:
+        """Restore values saved by state_text() into a set with the same names, shapes and dtype.
+
+        Everything is validated before any value is written (MALFORMED/checkpoint.*)."""
+        self.check_open()
+        lines: list[str] = text.split("\n")
+        expect_schema(lines, PARAMS_SCHEMA)
+        if field(lines, "dtype") != self.dtype:
+            raise TensorError("MALFORMED", "checkpoint.dtype", "checkpoint dtype differs")
+        if int(field(lines, "count")) != len(self.names):
+            raise TensorError("MALFORMED", "checkpoint.count", "checkpoint parameter count differs")
+        for i in range(len(self.names)):
+            self._check_entry(lines, i)
+        self._write_values(lines)
+
+    def _write_values(self, lines: list[str]) -> None:
+        for j in range(len(self.names)):
+            vals: list[float] = text_floats(field(lines, "value" + str(j)))
+            from_list_f(self.values[j], vals)
+
+    def _check_entry(self, lines: list[str], i: int) -> None:
+        # Separate method: --strict rejects raise next to owned values bound in a loop (E0390).
+        if field(lines, "name" + str(i)) != self.names[i]:
+            raise TensorError("MALFORMED", "checkpoint.name", "checkpoint parameter name differs")
+        shp: list[int] = text_ints(field(lines, "shape" + str(i)))
+        if len(shp) != len(self.values[i].shape):
+            raise TensorError("MALFORMED", "checkpoint.shape", "checkpoint parameter shape differs")
+        for k in range(len(shp)):
+            if shp[k] != self.values[i].shape[k]:
+                raise TensorError("MALFORMED", "checkpoint.shape", "checkpoint parameter shape differs")
+        vals: list[float] = text_floats(field(lines, "value" + str(i)))
+        if len(vals) != self.values[i].elements():
+            raise TensorError("MALFORMED", "checkpoint.value", "checkpoint value count differs")
+
+    def close(self) -> None:
+        """Release every value and gradient tensor. Idempotent.
+
+        RESOURCE_BUSY/tensor.live_views if an open Tape still holds a view of a
+        parameter; the set then stays open (close the tape first)."""
+        if self.state != 0:
+            return
+        for i in range(len(self.names)):
+            if self.values[i].live_views() > 0 or self.grads[i].live_views() > 0:
+                raise TensorError("RESOURCE_BUSY", "tensor.live_views", "a tape still holds a parameter view")
+        for j in range(len(self.names)):
+            self.grads[j].close()
+            self.values[j].close()
+        self.state = 1

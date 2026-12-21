@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Tensor math for autograd, executed as tigr_compute ExecutionPlans on the CPU scalar reference backend.
+
+Every helper here builds a small sealed plan, binds read-only views of its
+operands (so the operands refuse close() while the job runs) and a fresh
+output tensor, submits it on `CpuReferenceBackend` and returns the output.
+Liveness is re-checked by tigr_compute/tigr_tensor on every submit
+(ADR 0004): no cached descriptor state is trusted. CPU scalar only; no
+acceleration is implemented or claimed.
+
+matmul is not a tigr_tensor or tigr_compute op. It is built here from the
+real `dot` op: row and column views of the operands are bound as plan
+inputs and every output element is one `dot` node (f64 accumulation)."""
+
+from tensor import TensorError, TensorDesc, tensor_empty, view, transpose_view, check_dtype
+from tensor import from_list_f, to_list_f
+from compute import ExecutionPlan, PlanLimits, CpuReferenceBackend, ExecResult, HARD_MAX_OPS
+
+OP_ADD: int = 0
+OP_MUL: int = 1
+
+
+def shape_of(t: TensorDesc) -> list[int]:
+    """Return a fresh copy of a tensor's shape."""
+    out: list[int] = []
+    for d in t.shape:
+        out.append(d)
+    return out
+
+
+def ref(t: TensorDesc) -> TensorDesc:
+    """Return a read-only view covering all of t (a new registry entry the caller must close)."""
+    return view(t, t.shape, t.strides, t.byte_offset, False)
+
+
+def snapshot(t: TensorDesc) -> TensorDesc:
+    """Return a second descriptor of the same registry tensor (no new registry entry, ADR 0004).
+
+    Used to hand a plan output back to the caller without list.pop(): under
+    --strict a callee that removes list elements may not receive a borrowed
+    list element (E0402), which would forbid passing tape tensors to these helpers."""
+    return TensorDesc(t._slot)
+
+
+def one(n: int) -> list[int]:
+    """Return the rank-1 shape [n]."""
+    s: list[int] = []
+    s.append(n)
+    return s
+
+
+def two(m: int, n: int) -> list[int]:
+    """Return the rank-2 shape [m, n]."""
+    s: list[int] = []
+    s.append(m)
+    s.append(n)
+    return s
+
+
+def _close_all(ts: list[TensorDesc]) -> None:
+    i: int = len(ts) - 1
+    while i >= 0:
+        ts[i].close()
+        i -= 1
+
+
+def run_binary(be: CpuReferenceBackend, code: int, a: TensorDesc, b: TensorDesc, owner: str) -> TensorDesc:
+    """Return a new tensor a + b (code OP_ADD) or a * b (OP_MUL), run as a 2-op plan."""
+    shp: list[int] = shape_of(a)
+    p: ExecutionPlan = ExecutionPlan("plan.nn.binary", PlanLimits(4, 4, 1))
+    va: int = p.declare_input(a.dtype, shp)
+    vb: int = p.declare_input(b.dtype, shape_of(b))
+    vo: int = p.declare_output(a.dtype, shp)
+    t: int = -1
+    if code == OP_ADD:
+        t = p.add(va, vb)
+    else:
+        t = p.mul(va, vb)
+    p.store(t, vo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    ins.append(ref(a))
+    ins.append(ref(b))
+    outs: list[TensorDesc] = []
+    outs.append(tensor_empty(a.dtype, shp, owner))
+    r: ExecResult = be.submit(p, ins, outs)
+    _close_all(ins)
+    return snapshot(outs[0])
+
+
+def run_scale(be: CpuReferenceBackend, a: TensorDesc, c: float, owner: str) -> TensorDesc:
+    """Return a new tensor c * a (plan: fill c, mul, store)."""
+    shp: list[int] = shape_of(a)
+    p: ExecutionPlan = ExecutionPlan("plan.nn.scale", PlanLimits(4, 4, 1))
+    va: int = p.declare_input(a.dtype, shp)
+    vo: int = p.declare_output(a.dtype, shp)
+    f: int = p.full(a.dtype, shp, c)
+    m: int = p.mul(va, f)
+    p.store(m, vo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    ins.append(ref(a))
+    outs: list[TensorDesc] = []
+    outs.append(tensor_empty(a.dtype, shp, owner))
+    r: ExecResult = be.submit(p, ins, outs)
+    _close_all(ins)
+    return snapshot(outs[0])
+
+
+def run_full(be: CpuReferenceBackend, dtype: str, shape: list[int], c: float, owner: str) -> TensorDesc:
+    """Return a new tensor of the given shape with every element c (plan: fill, store)."""
+    p: ExecutionPlan = ExecutionPlan("plan.nn.full", PlanLimits(2, 2, 1))
+    vo: int = p.declare_output(dtype, shape)
+    f: int = p.full(dtype, shape, c)
+    p.store(f, vo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    outs.append(tensor_empty(dtype, shape, owner))
+    r: ExecResult = be.submit(p, ins, outs)
+    return snapshot(outs[0])
+
+
+def run_reduce(be: CpuReferenceBackend, a: TensorDesc, b: TensorDesc, use_dot: bool) -> float:
+    """Return sum(a) (use_dot False; b is ignored) or dot(a, b), f64-accumulated by the backend."""
+    p: ExecutionPlan = ExecutionPlan("plan.nn.reduce", PlanLimits(1, 1, 1))
+    va: int = p.declare_input(a.dtype, shape_of(a))
+    ins: list[TensorDesc] = []
+    ins.append(ref(a))
+    if use_dot:
+        vb: int = p.declare_input(b.dtype, shape_of(b))
+        p.dot(va, vb)
+        ins.append(ref(b))
+    else:
+        p.sum(va)
+    p.seal()
+    outs: list[TensorDesc] = []
+    r: ExecResult = be.submit(p, ins, outs)
+    _close_all(ins)
+    return r.scalars[0]
+
+
+def scalar_tensor(dtype: str, value: float, owner: str) -> TensorDesc:
+    """Return a new shape-[1] tensor holding value (rounded to dtype)."""
+    t: TensorDesc = tensor_empty(dtype, one(1), owner)
+    vals: list[float] = []
+    vals.append(value)
+    from_list_f(t, vals)
+    return t
+
+
+def first(t: TensorDesc) -> float:
+    """Return element 0 of a tensor (row-major order)."""
+    vals: list[float] = to_list_f(t)
+    return vals[0]
+
+
+def matmul(be: CpuReferenceBackend, x: TensorDesc, y: TensorDesc, owner: str) -> TensorDesc:
+    """Return a new row-major [m, n] tensor x @ y for rank-2 x [m, k] and y [k, n] (any strides).
+
+    One plan per output row: the row view of x and the n column views of y
+    are plan inputs and each output element is one `dot` node, accumulated in
+    f64 and rounded once to the dtype on write. n must be <= 4096 (plan op cap)."""
+    if len(x.shape) != 2 or len(y.shape) != 2:
+        raise TensorError("INVALID_INPUT", "shape.rank", "matmul needs rank-2 operands")
+    if x.dtype != y.dtype:
+        raise TensorError("INVALID_INPUT", "dtype.mismatch", "matmul operand dtypes differ")
+    m: int = x.shape[0]
+    k: int = x.shape[1]
+    n: int = y.shape[1]
+    if y.shape[0] != k:
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "matmul inner dims differ")
+    if n > HARD_MAX_OPS:
+        raise TensorError("OVERFLOW", "plan.ops", "matmul output width exceeds the plan op cap")
+    vals: list[float] = []
+    for i in range(m):
+        _matmul_row(be, x, y, i, vals)
+    out: TensorDesc = tensor_empty(x.dtype, two(m, n), owner)
+    from_list_f(out, vals)
+    return out
+
+
+def _matmul_row(be: CpuReferenceBackend, x: TensorDesc, y: TensorDesc, i: int, vals: list[float]) -> None:
+    # One plan: row i of x against every column of y; appends n dot results to vals.
+    # A separate function: --strict forbids raise in a function that binds owned values in a loop (E0390).
+    k: int = x.shape[1]
+    n: int = y.shape[1]
+    elem: int = check_dtype(x.dtype)
+    p: ExecutionPlan = ExecutionPlan("plan.nn.matmul_row", PlanLimits(n, 1, 1))
+    vr: int = p.declare_input(x.dtype, one(k))
+    cols: list[int] = []
+    for j in range(n):
+        cols.append(p.declare_input(y.dtype, one(k)))
+    for j2 in range(n):
+        p.dot(vr, cols[j2])
+    p.seal()
+    ins: list[TensorDesc] = []
+    ins.append(view(x, one(k), one(x.strides[1]), x.byte_offset + i * x.strides[0] * elem, False))
+    for j3 in range(n):
+        ins.append(view(y, one(k), one(y.strides[0]), y.byte_offset + j3 * y.strides[1] * elem, False))
+    outs: list[TensorDesc] = []
+    r: ExecResult = be.submit(p, ins, outs)
+    for j4 in range(n):
+        vals.append(r.scalars[j4])
+    _close_all(ins)
+
+
+def matmul_nt(be: CpuReferenceBackend, x: TensorDesc, y: TensorDesc, owner: str) -> TensorDesc:
+    """Return x @ transpose(y) using a transposed view of y (no copy)."""
+    yt: TensorDesc = transpose_view(y, two(1, 0), False)
+    out: TensorDesc = matmul(be, x, yt, owner)
+    yt.close()
+    return out
+
+
+def matmul_tn(be: CpuReferenceBackend, x: TensorDesc, y: TensorDesc, owner: str) -> TensorDesc:
+    """Return transpose(x) @ y using a transposed view of x (no copy)."""
+    xt: TensorDesc = transpose_view(x, two(1, 0), False)
+    out: TensorDesc = matmul(be, xt, y, owner)
+    xt.close()
+    return out

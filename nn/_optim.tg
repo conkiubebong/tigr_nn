@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Optimizers (SGD with momentum, AdamW), gradient clipping and finiteness checks.
+
+Update math is a scalar Tigr loop in f64 over the ParamSet's values and
+gradients (read with to_list_f, written back with from_list_f, which
+rounds once to the parameter dtype). tigr_compute has no sqrt or division
+op and cannot write in place, so the optimizers do not run as plans.
+Optimizer state (momentum buffer, AdamW moments) is kept in f64 lists, one
+flat list over all parameters in index order, and is saved bit-exactly by
+state_text(). A step whose gradients contain NaN or Inf is not applied:
+step() returns False and increments `skipped` (docs/02-training.md: a
+non-finite gradient stops the update; it is never silently masked).
+
+Formulas follow PyTorch's documented SGD and AdamW (decoupled weight decay)."""
+
+import math
+from tensor import TensorError, TensorDesc, copy_tensor
+from compute import CpuReferenceBackend
+from ._ops import run_reduce, run_scale
+from ._params import ParamSet
+from ._serial import floats_text, text_floats, field, expect_schema, float_bits, bits_float
+
+SGD_SCHEMA: str = "tann.nn.optim.sgd/1"
+ADAMW_SCHEMA: str = "tann.nn.optim.adamw/1"
+
+
+def is_finite(x: float) -> bool:
+    """Return False for NaN and +/-Inf."""
+    return x - x == 0.0
+
+
+def grads_finite(ps: ParamSet) -> bool:
+    """Return True if every gradient element is finite."""
+    for i in range(ps.count()):
+        g: list[float] = ps.grad(i)
+        for x in g:
+            if not is_finite(x):
+                return False
+    return True
+
+
+def grad_norm(ps: ParamSet) -> float:
+    """Return the global L2 norm of all gradients: sqrt(sum_i dot(g_i, g_i)), dots run as plans."""
+    ps.check_open()
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    total: float = 0.0
+    for i in range(ps.count()):
+        total = total + run_reduce(be, ps.grads[i], ps.grads[i], True)
+    if not is_finite(total):
+        return total
+    return math.sqrt(total)
+
+
+def clip_grad_norm(ps: ParamSet, max_norm: float) -> float:
+    """Clip by global L2 norm; return the norm measured before clipping.
+
+    If norm > max_norm, every gradient is multiplied by max_norm / (norm + 1e-6)
+    (PyTorch clip_grad_norm_ formula). A non-finite norm leaves the gradients
+    unchanged; the optimizer step then refuses to apply them."""
+    if max_norm <= 0.0:
+        raise TensorError("INVALID_INPUT", "clip.max_norm", "max_norm must be > 0")
+    norm: float = grad_norm(ps)
+    if not is_finite(norm) or norm <= max_norm:
+        return norm
+    factor: float = max_norm / (norm + 0.000001)
+    _scale_grads(ps, factor)
+    return norm
+
+
+def _scale_grads(ps: ParamSet, factor: float) -> None:
+    # Separate function: --strict rejects raise next to owned values bound in a loop (E0390).
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    for i in range(ps.count()):
+        tmp: TensorDesc = run_scale(be, ps.grads[i], factor, ps.set_id)
+        copy_tensor(tmp, ps.grads[i])
+        tmp.close()
+
+
+def clip_grad_value(ps: ParamSet, clip: float) -> int:
+    """Clamp every gradient element to [-clip, clip]; return how many elements changed."""
+    if clip <= 0.0:
+        raise TensorError("INVALID_INPUT", "clip.value", "clip must be > 0")
+    return _clamp(ps, clip)
+
+
+def _clamp(ps: ParamSet, clip: float) -> int:
+    changed: int = 0
+    for i in range(ps.count()):
+        g: list[float] = ps.grad(i)
+        for k in range(len(g)):
+            if g[k] > clip:
+                g[k] = clip
+                changed += 1
+            elif g[k] < -clip:
+                g[k] = -clip
+                changed += 1
+        ps.set_grad(i, g)
+    return changed
+
+
+def _powi(b: float, t: int) -> float:
+    r: float = 1.0
+    for i in range(t):
+        r = r * b
+    return r
+
+
+class SGD:
+    """SGD with optional momentum and coupled (L2) weight decay, PyTorch semantics:
+    g' = g + wd*p; buf = g' (first step) else momentum*buf + g'; p = p - lr*buf
+    (without momentum, p = p - lr*g')."""
+
+    lr: float
+    momentum: float
+    weight_decay: float
+    buf: list[float]
+    steps: int
+    skipped: int
+
+    def __init__(self, lr: float, momentum: float = 0.0, weight_decay: float = 0.0) -> None:
+        if lr <= 0.0 or momentum < 0.0 or momentum >= 1.0 or weight_decay < 0.0:
+            raise TensorError("INVALID_INPUT", "optim.config", "need lr > 0, 0 <= momentum < 1, weight_decay >= 0")
+        self.lr = lr
+        self.momentum = momentum
+        self.weight_decay = weight_decay
+        self.buf = []
+        self.steps = 0
+        self.skipped = 0
+
+    def step(self, ps: ParamSet) -> bool:
+        """Apply one update from ps's gradients; False (nothing changed) if any gradient is non-finite."""
+        ps.check_open()
+        if not grads_finite(ps):
+            self.skipped = self.skipped + 1
+            return False
+        use_buf: bool = self.momentum > 0.0
+        if use_buf and len(self.buf) == 0:
+            for z in range(ps.total()):
+                self.buf.append(0.0)
+        off: int = 0
+        for i in range(ps.count()):
+            p: list[float] = ps.get(i)
+            g: list[float] = ps.grad(i)
+            for k in range(len(p)):
+                d: float = g[k] + self.weight_decay * p[k]
+                if use_buf:
+                    if self.steps == 0:
+                        self.buf[off + k] = d
+                    else:
+                        self.buf[off + k] = self.momentum * self.buf[off + k] + d
+                    d = self.buf[off + k]
+                p[k] = p[k] - self.lr * d
+            ps.set(i, p)
+            off = off + len(p)
+        self.steps = self.steps + 1
+        return True
+
+    def state_text(self) -> str:
+        """Return config, counters and the momentum buffer as exact checkpoint text."""
+        cfg: list[float] = []
+        cfg.append(self.lr)
+        cfg.append(self.momentum)
+        cfg.append(self.weight_decay)
+        return (SGD_SCHEMA + "\nconfig=" + floats_text(cfg) + "\nsteps=" + str(self.steps)
+                + "\nskipped=" + str(self.skipped) + "\nbuf=" + floats_text(self.buf))
+
+    def load_text(self, text: str) -> None:
+        """Restore state saved by state_text(); the config must match this optimizer's bit for bit."""
+        lines: list[str] = text.split("\n")
+        expect_schema(lines, SGD_SCHEMA)
+        cfg: list[float] = text_floats(field(lines, "config"))
+        if len(cfg) != 3 or float_bits(cfg[0]) != float_bits(self.lr) or float_bits(cfg[1]) != float_bits(self.momentum) or float_bits(cfg[2]) != float_bits(self.weight_decay):
+            raise TensorError("MALFORMED", "checkpoint.config", "optimizer config differs from the checkpoint")
+        st: int = int(field(lines, "steps"))
+        sk: int = int(field(lines, "skipped"))
+        b: list[float] = text_floats(field(lines, "buf"))
+        if st < 0 or sk < 0:
+            raise TensorError("MALFORMED", "checkpoint.counter", "negative counter")
+        self.steps = st
+        self.skipped = sk
+        self.buf = b
+
+
+class AdamWConfig:
+    """AdamW hyperparameters (grouped so AdamW stays under the 9-field leak trigger)."""
+
+    lr: float
+    beta1: float
+    beta2: float
+    eps: float
+    weight_decay: float
+
+    def __init__(self, lr: float, beta1: float = 0.9, beta2: float = 0.999, eps: float = 0.00000001,
+                 weight_decay: float = 0.01) -> None:
+        if lr <= 0.0 or beta1 < 0.0 or beta1 >= 1.0 or beta2 < 0.0 or beta2 >= 1.0 or eps <= 0.0 or weight_decay < 0.0:
+            raise TensorError("INVALID_INPUT", "optim.config", "need lr > 0, 0 <= betas < 1, eps > 0, weight_decay >= 0")
+        self.lr = lr
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self.weight_decay = weight_decay
+
+    def as_list(self) -> list[float]:
+        """Return [lr, beta1, beta2, eps, weight_decay]."""
+        out: list[float] = []
+        out.append(self.lr)
+        out.append(self.beta1)
+        out.append(self.beta2)
+        out.append(self.eps)
+        out.append(self.weight_decay)
+        return out
+
+
+class AdamW:
+    """AdamW with decoupled weight decay (PyTorch torch.optim.AdamW, amsgrad=False):
+    t += 1; p *= (1 - lr*wd); m = b1*m + (1-b1)*g; v = b2*v + (1-b2)*g*g;
+    denom = sqrt(v)/sqrt(1-b2^t) + eps; p -= (lr/(1-b1^t)) * m/denom."""
+
+    cfg: AdamWConfig
+    m: list[float]
+    v: list[float]
+    steps: int
+    skipped: int
+
+    def __init__(self, cfg: AdamWConfig) -> None:
+        self.cfg = cfg
+        self.m = []
+        self.v = []
+        self.steps = 0
+        self.skipped = 0
+
+    def step(self, ps: ParamSet) -> bool:
+        """Apply one update from ps's gradients; False (nothing changed) if any gradient is non-finite."""
+        ps.check_open()
+        if not grads_finite(ps):
+            self.skipped = self.skipped + 1
+            return False
+        if len(self.m) == 0:
+            for z in range(ps.total()):
+                self.m.append(0.0)
+                self.v.append(0.0)
+        if len(self.m) != ps.total():
+            raise TensorError("INVALID_INPUT", "optim.state_size", "optimizer state does not match the parameters")
+        self._update(ps)
+        return True
+
+    def _update(self, ps: ParamSet) -> None:
+        # Separate method: --strict rejects raise next to owned values bound in a loop (E0390).
+        lr: float = self.cfg.lr
+        b1: float = self.cfg.beta1
+        b2: float = self.cfg.beta2
+        t: int = self.steps + 1
+        bc1: float = 1.0 - _powi(b1, t)
+        bc2: float = 1.0 - _powi(b2, t)
+        step_size: float = lr / bc1
+        bc2_sqrt: float = math.sqrt(bc2)
+        decay: float = 1.0 - lr * self.cfg.weight_decay
+        off: int = 0
+        for i in range(ps.count()):
+            p: list[float] = ps.get(i)
+            g: list[float] = ps.grad(i)
+            for k in range(len(p)):
+                j: int = off + k
+                gk: float = g[k]
+                p[k] = p[k] * decay
+                self.m[j] = b1 * self.m[j] + (1.0 - b1) * gk
+                self.v[j] = b2 * self.v[j] + (1.0 - b2) * gk * gk
+                denom: float = math.sqrt(self.v[j]) / bc2_sqrt + self.cfg.eps
+                p[k] = p[k] - step_size * (self.m[j] / denom)
+            ps.set(i, p)
+            off = off + len(p)
+        self.steps = t
+
+    def state_text(self) -> str:
+        """Return config, counters and both moment vectors as exact checkpoint text."""
+        # Bound first: a temporary list argument leaked 2 blocks per call under --strict (F06 gap).
+        cfg: list[float] = self.cfg.as_list()
+        return (ADAMW_SCHEMA + "\nconfig=" + floats_text(cfg) + "\nsteps=" + str(self.steps)
+                + "\nskipped=" + str(self.skipped) + "\nm=" + floats_text(self.m) + "\nv=" + floats_text(self.v))
+
+    def load_text(self, text: str) -> None:
+        """Restore state saved by state_text(); the config must match bit for bit."""
+        lines: list[str] = text.split("\n")
+        expect_schema(lines, ADAMW_SCHEMA)
+        cfg: list[float] = text_floats(field(lines, "config"))
+        mine: list[float] = self.cfg.as_list()
+        if len(cfg) != 5:
+            raise TensorError("MALFORMED", "checkpoint.config", "optimizer config differs from the checkpoint")
+        for i in range(5):
+            if float_bits(cfg[i]) != float_bits(mine[i]):
+                raise TensorError("MALFORMED", "checkpoint.config", "optimizer config differs from the checkpoint")
+        st: int = int(field(lines, "steps"))
+        sk: int = int(field(lines, "skipped"))
+        m: list[float] = text_floats(field(lines, "m"))
+        v: list[float] = text_floats(field(lines, "v"))
+        if st < 0 or sk < 0 or len(m) != len(v):
+            raise TensorError("MALFORMED", "checkpoint.counter", "bad counters or moment sizes")
+        self.steps = st
+        self.skipped = sk
+        self.m = m
+        self.v = v

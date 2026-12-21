@@ -1,0 +1,10 @@
+/work/
+/planning/
+/modules/
+/out/
+/dist/
+__tgcache__/
+__pycache__/
+.ruff_cache/
+*.exe
+*.zip

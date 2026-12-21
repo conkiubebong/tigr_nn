@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Reverse-mode autograd, optimizers and checkpointable training state on tigr_tensor / tigr_compute.
+
+CPU scalar reference only: forward and gradient math run as tigr_compute
+plans on `cpu-scalar-ref`; optimizer updates are scalar f64 loops. No GPU,
+NPU, SIMD or other acceleration is implemented or claimed."""
+from ._serial import float_bits, bits_float, floats_text, text_floats
+from ._rng import Rng, RNG_SCHEMA
+from ._params import ParamSet, PARAMS_SCHEMA
+from ._ops import matmul, run_binary, run_scale, run_reduce, OP_ADD, OP_MUL
+from ._tape import Tape, node_op_name
+from ._optim import SGD, AdamW, AdamWConfig, clip_grad_norm, clip_grad_value, grad_norm, grads_finite, is_finite

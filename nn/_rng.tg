@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Checkpointable deterministic RNG: xoshiro128** (Blackman and Vigna, public domain
+reference algorithm), seeded through a SplitMix32-style mixer.
+
+Implemented with plain `int` arithmetic on 32-bit words (every product and
+shift stays below 2^53), not u64: DaoMai 0.2.36 rejects u64 shifts on
+android-arm64/armv7 ("unsupported fixed-width operation fx_shl", F06
+probe), so a u64 generator such as SplitMix64 would not build on ARM.
+The whole state is four ints plus a draw counter, and `state_text()` /
+`rng_from_text()` round-trip it exactly, so a resumed run draws the same
+sequence as an uninterrupted one. Not a cryptographic generator."""
+
+from tensor import TensorError
+from ._serial import ints_text, text_ints, field, expect_schema
+
+M32: int = 4294967295
+RNG_SCHEMA: str = "tann.nn.rng.xoshiro128ss/1"
+
+
+def mul32(a: int, b: int) -> int:
+    """Return (a * b) mod 2^32 for a, b in [0, 2^32) without exceeding 2^53."""
+    lo: int = a * (b & 65535)
+    hi: int = (a * (b >> 16)) & 65535
+    return (lo + (hi << 16)) & M32
+
+
+def rotl32(x: int, k: int) -> int:
+    """Rotate a 32-bit word left by k (0 < k < 32)."""
+    return ((x << k) & M32) | (x >> (32 - k))
+
+
+def _mix32(z: int) -> int:
+    z = (z ^ (z >> 16)) & M32
+    z = mul32(z, 2246822507)
+    z = (z ^ (z >> 13)) & M32
+    z = mul32(z, 3266489909)
+    return (z ^ (z >> 16)) & M32
+
+
+class Rng:
+    """Seeded generator. Draw with next_u32/uniform/below; save with state_text()."""
+
+    s: list[int]
+    draws: int
+
+    def __init__(self, seed: int) -> None:
+        if seed < 0 or seed > 9007199254740991:
+            raise TensorError("INVALID_INPUT", "rng.seed", "seed must be in 0..2^53-1")
+        self.s = []
+        self.draws = 0
+        z: int = (seed & M32) ^ mul32(seed >> 32, 2654435769)
+        nonzero: bool = False
+        for i in range(4):
+            z = (z + 2654435769) & M32
+            w: int = _mix32(z)
+            if w != 0:
+                nonzero = True
+            self.s.append(w)
+        if not nonzero:
+            self.s[0] = 1
+
+    def next_u32(self) -> int:
+        """Return the next 32-bit draw in [0, 2^32)."""
+        s0: int = self.s[0]
+        s1: int = self.s[1]
+        s2: int = self.s[2]
+        s3: int = self.s[3]
+        result: int = mul32(rotl32(mul32(s1, 5), 7), 9)
+        t: int = (s1 << 9) & M32
+        s2 = s2 ^ s0
+        s3 = s3 ^ s1
+        s1 = s1 ^ s2
+        s0 = s0 ^ s3
+        s2 = s2 ^ t
+        s3 = rotl32(s3, 11)
+        self.s[0] = s0
+        self.s[1] = s1
+        self.s[2] = s2
+        self.s[3] = s3
+        self.draws = self.draws + 1
+        return result
+
+    def uniform(self) -> float:
+        """Return a float in [0, 1) with 53 random bits (two draws)."""
+        a: int = self.next_u32() >> 5
+        b: int = self.next_u32() >> 6
+        return float(a * 67108864 + b) * (1.0 / 9007199254740992.0)
+
+    def uniform_range(self, lo: float, hi: float) -> float:
+        """Return lo + (hi - lo) * uniform()."""
+        return lo + (hi - lo) * self.uniform()
+
+    def below(self, n: int) -> int:
+        """Return an unbiased int in [0, n) by rejection sampling, 1 <= n <= 2^32."""
+        if n < 1 or n > 4294967296:
+            raise TensorError("INVALID_INPUT", "rng.range", "n must be in 1..2^32")
+        limit: int = 4294967296 - (4294967296 % n)
+        r: int = self.next_u32()
+        while r >= limit:
+            r = self.next_u32()
+        return r % n
+
+    def state_text(self) -> str:
+        """Return the exact generator state as checkpoint text."""
+        return RNG_SCHEMA + "\nstate=" + ints_text(self.s) + "\ndraws=" + str(self.draws)
+
+    def load_text(self, text: str) -> None:
+        """Replace the state with one saved by state_text(); validates before changing anything."""
+        lines: list[str] = text.split("\n")
+        expect_schema(lines, RNG_SCHEMA)
+        st: list[int] = text_ints(field(lines, "state"))
+        d: int = int(field(lines, "draws"))
+        if len(st) != 4:
+            raise TensorError("MALFORMED", "checkpoint.rng_state", "rng state needs 4 words")
+        nonzero: bool = False
+        for w in st:
+            if w < 0 or w > M32:
+                raise TensorError("MALFORMED", "checkpoint.rng_state", "rng word outside 0..2^32-1")
+            if w != 0:
+                nonzero = True
+        if not nonzero or d < 0:
+            raise TensorError("MALFORMED", "checkpoint.rng_state", "rng state is all zero or draws < 0")
+        for i in range(4):
+            self.s[i] = st[i]
+        self.draws = d

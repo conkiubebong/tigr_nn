@@ -1,0 +1,79 @@
+# Leak gate driver (tensor-backend.md section 4.6): N full training steps.
+# Each step: RNG batch, tape forward (matmul/add/mse), backward, tape close, global-norm clip,
+# AdamW step; every 5th step also checkpoints rng/optimizer/params to text and reloads them.
+# Build with --mem-stats and compare live blocks for different N; the count must not grow with N.
+import sys
+from tensor import live_tensor_count, live_buffer_count
+from nn import ParamSet, Tape, Rng, AdamW, AdamWConfig, clip_grad_norm
+
+
+def s2(m: int, n: int) -> list[int]:
+    s: list[int] = []
+    s.append(m)
+    s.append(n)
+    return s
+
+
+def step(ps: ParamSet, opt: AdamW, rng: Rng) -> float:
+    xs: list[float] = []
+    for i in range(12):
+        xs.append(rng.uniform_range(-1.0, 1.0))
+    ys: list[float] = []
+    for r in range(4):
+        ys.append(xs[r * 3] - 2.0 * xs[r * 3 + 1])
+        ys.append(0.5 * xs[r * 3 + 2])
+    ps.zero_grad()
+    tp: Tape = Tape("tape.leak")
+    x: int = tp.constant("f32", s2(4, 3), xs)
+    y: int = tp.constant("f32", s2(4, 2), ys)
+    w: int = tp.param(ps, 0)
+    b: int = tp.param(ps, 1)
+    h: int = tp.matmul(x, w)
+    pred: int = tp.add(h, b)
+    loss: int = tp.mse(pred, y)
+    lv: float = tp.backward(loss, ps)
+    tp.close()
+    clip_grad_norm(ps, 1.0)
+    opt.step(ps)
+    return lv
+
+
+def checkpoint_round(ps: ParamSet, opt: AdamW, rng: Rng) -> int:
+    a: str = ps.state_text()
+    b: str = opt.state_text()
+    c: str = rng.state_text()
+    ps.load_text(a)
+    opt.load_text(b)
+    rng.load_text(c)
+    return len(a) + len(b) + len(c)
+
+
+def main() -> None:
+    n: int = 10
+    argv: list[str] = sys.argv
+    if len(argv) > 1:
+        n = int(argv[1])
+    rng: Rng = Rng(2026)
+    ps: ParamSet = ParamSet("ps.leak", "f32")
+    w0: list[float] = []
+    for i in range(6):
+        w0.append(rng.uniform_range(-0.5, 0.5))
+    ps.add("W", s2(3, 2), w0)
+    b0: list[float] = []
+    for j in range(8):
+        b0.append(0.0)
+    ps.add("B", s2(4, 2), b0)
+    cfg: AdamWConfig = AdamWConfig(0.05)
+    opt: AdamW = AdamW(cfg)
+    acc: float = 0.0
+    chars: int = 0
+    for k in range(n):
+        acc = acc + step(ps, opt, rng)
+        if k % 5 == 4:
+            chars = chars + checkpoint_round(ps, opt, rng)
+    ps.close()
+    print("steps", n, "loss_sum", acc, "ckpt_chars", chars, "open_tensors", live_tensor_count(),
+          "open_buffers", live_buffer_count())
+
+
+main()

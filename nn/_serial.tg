@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Bit-exact text serialization of f64 values for checkpoints.
+
+A float is stored as the signed decimal of its IEEE-754 binary64 bit
+pattern (mem.write_f64 then mem.read_i64), so save then load reproduces
+every value exactly, including -0.0, subnormals, inf and NaN payloads.
+Decimal float printing is not used because its round trip is not
+guaranteed. Only mem read/write of i64/f64 are used: they build on
+android-arm64/armv7 (F01 probes), unlike u64 shifts."""
+
+import mem
+from tensor import TensorError
+
+
+def float_bits(x: float) -> int:
+    """Return the binary64 bit pattern of x as a signed int."""
+    p: int = mem.alloc(8)
+    if p == 0:
+        raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+    mem.write_f64(p, x)
+    b: int = mem.read_i64(p)
+    mem.free(p)
+    return b
+
+
+def bits_float(b: int) -> float:
+    """Return the float whose binary64 bit pattern is b (inverse of float_bits)."""
+    p: int = mem.alloc(8)
+    if p == 0:
+        raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+    mem.write_i64(p, b)
+    x: float = mem.read_f64(p)
+    mem.free(p)
+    return x
+
+
+def floats_text(values: list[float]) -> str:
+    """Return values as comma-separated bit patterns ("" for an empty list)."""
+    out: str = ""
+    p: int = mem.alloc(8)
+    if p == 0:
+        raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+    for i in range(len(values)):
+        mem.write_f64(p, values[i])
+        if i > 0:
+            out = out + ","
+        out = out + str(mem.read_i64(p))
+    mem.free(p)
+    return out
+
+
+def text_floats(text: str) -> list[float]:
+    """Parse the output of floats_text back to the exact floats."""
+    out: list[float] = []
+    if len(text) == 0:
+        return out
+    parts: list[str] = text.split(",")
+    p: int = mem.alloc(8)
+    if p == 0:
+        raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+    for s in parts:
+        mem.write_i64(p, int(s))
+        out.append(mem.read_f64(p))
+    mem.free(p)
+    return out
+
+
+def ints_text(values: list[int]) -> str:
+    """Return ints as a comma-separated decimal list."""
+    out: str = ""
+    for i in range(len(values)):
+        if i > 0:
+            out = out + ","
+        out = out + str(values[i])
+    return out
+
+
+def text_ints(text: str) -> list[int]:
+    """Parse the output of ints_text."""
+    out: list[int] = []
+    if len(text) == 0:
+        return out
+    parts: list[str] = text.split(",")
+    for s in parts:
+        out.append(int(s))
+    return out
+
+
+def field(lines: list[str], key: str) -> str:
+    """Return the value of the line "key=value", or raise MALFORMED/checkpoint.field."""
+    prefix: str = key + "="
+    n: int = len(prefix)
+    for ln in lines:
+        if len(ln) >= n and ln[0:n] == prefix:
+            return ln[n:len(ln)]
+    raise TensorError("MALFORMED", "checkpoint.field", "checkpoint field is missing")
+
+
+def expect_schema(lines: list[str], schema: str) -> None:
+    """Raise MALFORMED/checkpoint.schema unless the first line equals schema."""
+    if len(lines) < 1 or lines[0] != schema:
+        raise TensorError("MALFORMED", "checkpoint.schema", "checkpoint schema differs")

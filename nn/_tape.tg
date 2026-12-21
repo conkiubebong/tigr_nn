@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Reverse-mode autograd tape over tigr_tensor f32/f64 tensors.
+
+Forward ops run immediately as tigr_compute plans (see _ops) and record one
+node each. `backward(loss, params)` walks the nodes in reverse, runs the
+gradient formulas as further plans, accumulates leaf gradients into the
+ParamSet, and closes every node's value and gradient tensor right after
+the node is processed (its last use), so peak memory is bounded by the
+values still needed. `close()` releases whatever is left (idempotent).
+There is no finalizer: a tape that is not closed keeps its parameter views
+open, and the ParamSet then refuses close() with RESOURCE_BUSY.
+
+Lifetime rules (ADR 0004): node tensors are owned by the tape and addressed
+by index; parameters enter the tape as read-only views, so a parameter
+cannot be closed under a live tape. Liveness is re-read from the tigr_tensor
+registry on every op; no descriptor snapshot is trusted across calls.
+A tape is single-use: one backward, then close. Build a new tape per step."""
+
+from tensor import TensorError, TensorDesc, tensor_empty, from_list_f, to_list_f, clone
+from compute import CpuReferenceBackend
+from ._ops import OP_ADD, OP_MUL, ref, shape_of, run_binary, run_scale, run_full, run_reduce
+from ._ops import scalar_tensor, first, matmul, matmul_nt, matmul_tn
+from ._params import ParamSet
+
+N_PARAM: int = 0
+N_CONST: int = 1
+N_ADD: int = 2
+N_MUL: int = 3
+N_SCALE: int = 4
+N_SUM: int = 5
+N_DOT: int = 6
+N_MATMUL: int = 7
+
+# meta layout per node: op, a, b, value index, grad index, param index, requires_grad.
+W: int = 7
+F_OP: int = 0
+F_A: int = 1
+F_B: int = 2
+F_VAL: int = 3
+F_GRAD: int = 4
+F_PARAM: int = 5
+F_REQ: int = 6
+
+T_OPEN: int = 0
+T_SPENT: int = 1
+T_CLOSED: int = 2
+
+
+def node_op_name(op: int) -> str:
+    """Return the name of a node op code."""
+    if op == N_PARAM:
+        return "param"
+    if op == N_CONST:
+        return "const"
+    if op == N_ADD:
+        return "add"
+    if op == N_MUL:
+        return "mul"
+    if op == N_SCALE:
+        return "scale"
+    if op == N_SUM:
+        return "sum"
+    if op == N_DOT:
+        return "dot"
+    return "matmul"
+
+
+class Tape:
+    """One forward/backward pass. Node ids are ints returned by the op methods.
+
+    Kept at 7 fields: DaoMai 0.2.36 --strict native leaks a 9+ field instance
+    that has a list[float] or class field (F02 report, gap 2)."""
+
+    tape_id: str
+    state: int
+    be: CpuReferenceBackend
+    ts: list[TensorDesc]
+    meta: list[int]
+    cval: list[float]
+    set_id: str
+
+    def __init__(self, tape_id: str) -> None:
+        self.tape_id = tape_id
+        self.state = T_OPEN
+        self.be = CpuReferenceBackend()
+        self.ts = []
+        self.meta = []
+        self.cval = []
+        self.set_id = ""
+
+    # ---- bookkeeping --------------------------------------------------
+    def _check_open(self) -> None:
+        if self.state == T_CLOSED:
+            raise TensorError("RESOURCE_CLOSED", "tape.closed", "tape is closed")
+        if self.state == T_SPENT:
+            raise TensorError("INVALID_INPUT", "tape.consumed", "tape already ran backward")
+
+    def _check_node(self, n: int) -> None:
+        if n < 0 or n * W >= len(self.meta):
+            raise TensorError("INVALID_INPUT", "tape.node", "unknown node id")
+
+    def _m(self, n: int, f: int) -> int:
+        return self.meta[n * W + f]
+
+    def _push(self, op: int, a: int, b: int, val: int, c: float, param: int, req: int) -> int:
+        n: int = len(self.meta) // W
+        self.meta.append(op)
+        self.meta.append(a)
+        self.meta.append(b)
+        self.meta.append(val)
+        self.meta.append(-1)
+        self.meta.append(param)
+        self.meta.append(req)
+        self.cval.append(c)
+        return n
+
+    def _req2(self, a: int, b: int) -> int:
+        if self._m(a, F_REQ) == 1 or self._m(b, F_REQ) == 1:
+            return 1
+        return 0
+
+    def node_count(self) -> int:
+        """Return the number of recorded nodes."""
+        return len(self.meta) // W
+
+    def open_tensors(self) -> int:
+        """Return how many tape-held tensors (values, grads, parameter views) are still OPEN."""
+        n: int = 0
+        for t in self.ts:
+            if t.state() == "OPEN":
+                n += 1
+        return n
+
+    # ---- leaves -------------------------------------------------------
+    def param(self, ps: ParamSet, i: int) -> int:
+        """Record parameter i of ps as a leaf that requires grad (a read-only view; no copy)."""
+        self._check_open()
+        ps.check_open()
+        if i < 0 or i >= ps.count():
+            raise TensorError("INVALID_INPUT", "params.index", "parameter index out of range")
+        if len(self.set_id) == 0:
+            self.set_id = ps.set_id
+        elif self.set_id != ps.set_id:
+            raise TensorError("INVALID_INPUT", "tape.param_set", "a tape takes parameters from one ParamSet")
+        v: TensorDesc = ref(ps.values[i])
+        self.ts.append(v)
+        return self._push(N_PARAM, -1, -1, len(self.ts) - 1, 0.0, i, 1)
+
+    def constant(self, dtype: str, shape: list[int], vals: list[float]) -> int:
+        """Record a constant leaf (no grad) holding vals (row-major, rounded to dtype)."""
+        self._check_open()
+        t: TensorDesc = tensor_empty(dtype, shape, self.tape_id)
+        self.ts.append(t)
+        from_list_f(self.ts[len(self.ts) - 1], vals)
+        return self._push(N_CONST, -1, -1, len(self.ts) - 1, 0.0, -1, 0)
+
+    # ---- ops ----------------------------------------------------------
+    def _val(self, n: int) -> int:
+        return self._m(n, F_VAL)
+
+    def add(self, a: int, b: int) -> int:
+        """Record a + b (same dtype and shape)."""
+        self._check_open()
+        self._check_node(a)
+        self._check_node(b)
+        va: int = self._val(a)
+        vb: int = self._val(b)
+        t: TensorDesc = run_binary(self.be, OP_ADD, self.ts[va], self.ts[vb], self.tape_id)
+        self.ts.append(t)
+        return self._push(N_ADD, a, b, len(self.ts) - 1, 0.0, -1, self._req2(a, b))
+
+    def mul(self, a: int, b: int) -> int:
+        """Record a * b elementwise (same dtype and shape)."""
+        self._check_open()
+        self._check_node(a)
+        self._check_node(b)
+        va: int = self._val(a)
+        vb: int = self._val(b)
+        t: TensorDesc = run_binary(self.be, OP_MUL, self.ts[va], self.ts[vb], self.tape_id)
+        self.ts.append(t)
+        return self._push(N_MUL, a, b, len(self.ts) - 1, 0.0, -1, self._req2(a, b))
+
+    def scale(self, a: int, c: float) -> int:
+        """Record c * a for a constant float c."""
+        self._check_open()
+        self._check_node(a)
+        va: int = self._val(a)
+        t: TensorDesc = run_scale(self.be, self.ts[va], c, self.tape_id)
+        self.ts.append(t)
+        return self._push(N_SCALE, a, -1, len(self.ts) - 1, c, -1, self._m(a, F_REQ))
+
+    def sub(self, a: int, b: int) -> int:
+        """Record a - b as a + (-1) * b (two nodes)."""
+        nb: int = self.scale(b, -1.0)
+        return self.add(a, nb)
+
+    def sum(self, a: int) -> int:
+        """Record the sum of all elements of a as a shape-[1] value (f64 accumulation)."""
+        self._check_open()
+        self._check_node(a)
+        va: int = self._val(a)
+        s: float = run_reduce(self.be, self.ts[va], self.ts[va], False)
+        dt: str = self.ts[va].dtype
+        t: TensorDesc = scalar_tensor(dt, s, self.tape_id)
+        self.ts.append(t)
+        return self._push(N_SUM, a, -1, len(self.ts) - 1, 0.0, -1, self._m(a, F_REQ))
+
+    def dot(self, a: int, b: int) -> int:
+        """Record sum(a * b) as a shape-[1] value (same dtype and shape, f64 accumulation)."""
+        self._check_open()
+        self._check_node(a)
+        self._check_node(b)
+        va: int = self._val(a)
+        vb: int = self._val(b)
+        s: float = run_reduce(self.be, self.ts[va], self.ts[vb], True)
+        dt: str = self.ts[va].dtype
+        t: TensorDesc = scalar_tensor(dt, s, self.tape_id)
+        self.ts.append(t)
+        return self._push(N_DOT, a, b, len(self.ts) - 1, 0.0, -1, self._req2(a, b))
+
+    def matmul(self, a: int, b: int) -> int:
+        """Record a @ b for rank-2 a [m, k] and b [k, n] (built from dot; see _ops.matmul)."""
+        self._check_open()
+        self._check_node(a)
+        self._check_node(b)
+        va: int = self._val(a)
+        vb: int = self._val(b)
+        t: TensorDesc = matmul(self.be, self.ts[va], self.ts[vb], self.tape_id)
+        self.ts.append(t)
+        return self._push(N_MATMUL, a, b, len(self.ts) - 1, 0.0, -1, self._req2(a, b))
+
+    def mean(self, a: int) -> int:
+        """Record sum(a) / numel(a) (two nodes)."""
+        va: int = self._val(a)
+        n: int = self.ts[va].elements()
+        s: int = self.sum(a)
+        return self.scale(s, 1.0 / float(n))
+
+    def mse(self, pred: int, target: int) -> int:
+        """Record mean((pred - target)^2)."""
+        d: int = self.sub(pred, target)
+        sq: int = self.mul(d, d)
+        return self.mean(sq)
+
+    def value(self, n: int) -> list[float]:
+        """Return node n's value (row-major). Not available after backward released it."""
+        self._check_node(n)
+        vn: int = self._val(n)
+        return to_list_f(self.ts[vn])
+
+    # ---- backward -----------------------------------------------------
+    def _accum(self, n: int, idx: int) -> None:
+        # Take ownership of ts[idx] as (part of) node n's gradient.
+        g: int = self._m(n, F_GRAD)
+        if g < 0:
+            self.meta[n * W + F_GRAD] = idx
+            return
+        t: TensorDesc = run_binary(self.be, OP_ADD, self.ts[g], self.ts[idx], self.tape_id)
+        self.ts.append(t)
+        self.ts[g].close()
+        self.ts[idx].close()
+        self.meta[n * W + F_GRAD] = len(self.ts) - 1
+
+    def _give(self, n: int, src: int) -> None:
+        # Node n receives a copy of ts[src] as a gradient contribution.
+        if self._m(n, F_REQ) == 0:
+            return
+        t: TensorDesc = clone(self.ts[src], self.tape_id)
+        self.ts.append(t)
+        self._accum(n, len(self.ts) - 1)
+
+    def _give_mul(self, n: int, g: int, other: int) -> None:
+        if self._m(n, F_REQ) == 0:
+            return
+        t: TensorDesc = run_binary(self.be, OP_MUL, self.ts[g], self.ts[other], self.tape_id)
+        self.ts.append(t)
+        self._accum(n, len(self.ts) - 1)
+
+    def _give_scale(self, n: int, src: int, c: float) -> None:
+        if self._m(n, F_REQ) == 0:
+            return
+        t: TensorDesc = run_scale(self.be, self.ts[src], c, self.tape_id)
+        self.ts.append(t)
+        self._accum(n, len(self.ts) - 1)
+
+    def _give_full(self, n: int, c: float) -> None:
+        if self._m(n, F_REQ) == 0:
+            return
+        v: int = self._val(n)
+        dt: str = self.ts[v].dtype
+        shp: list[int] = shape_of(self.ts[v])
+        t: TensorDesc = run_full(self.be, dt, shp, c, self.tape_id)
+        self.ts.append(t)
+        self._accum(n, len(self.ts) - 1)
+
+    def _give_matmul(self, n: int, x: int, y: int, mode: int) -> None:
+        # mode 0: x @ y^T, mode 1: x^T @ y.
+        if self._m(n, F_REQ) == 0:
+            return
+        if mode == 0:
+            t: TensorDesc = matmul_nt(self.be, self.ts[x], self.ts[y], self.tape_id)
+            self.ts.append(t)
+        else:
+            u: TensorDesc = matmul_tn(self.be, self.ts[x], self.ts[y], self.tape_id)
+            self.ts.append(u)
+        self._accum(n, len(self.ts) - 1)
+
+    def _backward_node(self, i: int, g: int, ps: ParamSet) -> None:
+        op: int = self._m(i, F_OP)
+        a: int = self._m(i, F_A)
+        b: int = self._m(i, F_B)
+        if op == N_PARAM:
+            pi: int = self._m(i, F_PARAM)
+            ps.accumulate(pi, self.ts[g])
+        elif op == N_ADD:
+            self._give(a, g)
+            self._give(b, g)
+        elif op == N_MUL:
+            vb: int = self._val(b)
+            va: int = self._val(a)
+            self._give_mul(a, g, vb)
+            self._give_mul(b, g, va)
+        elif op == N_SCALE:
+            self._give_scale(a, g, self.cval[i])
+        elif op == N_SUM:
+            gv: float = first(self.ts[g])
+            self._give_full(a, gv)
+        elif op == N_DOT:
+            gd: float = first(self.ts[g])
+            vb2: int = self._val(b)
+            va2: int = self._val(a)
+            self._give_scale(a, vb2, gd)
+            self._give_scale(b, va2, gd)
+        elif op == N_MATMUL:
+            # dA = G @ B^T, dB = A^T @ G.
+            vb3: int = self._val(b)
+            va3: int = self._val(a)
+            self._give_matmul(a, g, vb3, 0)
+            self._give_matmul(b, va3, g, 1)
+
+    def backward(self, loss: int, ps: ParamSet) -> float:
+        """Backpropagate d(loss)/d(.) and add the parameter gradients into ps; return the loss value.
+
+        loss must hold exactly one element. Gradients ADD to ps (call
+        ps.zero_grad() first for a fresh step). Every node tensor is closed as
+        soon as the node is processed. The tape is then spent: call close()."""
+        self._check_open()
+        self._check_node(loss)
+        ps.check_open()
+        if len(self.set_id) > 0 and self.set_id != ps.set_id:
+            raise TensorError("INVALID_INPUT", "tape.param_set", "backward needs the ParamSet the tape used")
+        lv_t: int = self._val(loss)
+        if self.ts[lv_t].elements() != 1:
+            raise TensorError("INVALID_INPUT", "tape.loss_shape", "loss must have exactly one element")
+        lv: float = first(self.ts[lv_t])
+        if self._m(loss, F_REQ) == 1:
+            dt: str = self.ts[lv_t].dtype
+            shp: list[int] = shape_of(self.ts[lv_t])
+            seed: TensorDesc = run_full(self.be, dt, shp, 1.0, self.tape_id)
+            self.ts.append(seed)
+            self.meta[loss * W + F_GRAD] = len(self.ts) - 1
+        i: int = self.node_count() - 1
+        while i >= 0:
+            g: int = self._m(i, F_GRAD)
+            if g >= 0:
+                self._backward_node(i, g, ps)
+                self.ts[g].close()
+            # Last use of this node's value: every consumer has a larger id.
+            vi: int = self._val(i)
+            self.ts[vi].close()
+            i -= 1
+        self.state = T_SPENT
+        return lv
+
+    def close(self) -> None:
+        """Release every tensor and parameter view the tape still holds. Idempotent."""
+        if self.state == T_CLOSED:
+            return
+        i: int = len(self.ts) - 1
+        while i >= 0:
+            self.ts[i].close()
+            i -= 1
+        self.state = T_CLOSED
