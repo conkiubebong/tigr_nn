@@ -1,5 +1,14 @@
 # tigr_nn
 
+## Package install
+
+```sh
+daomai install tigr_tensor-0.1.0 tigr_compute-0.1.0 tigr_nn-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
 Reverse-mode autograd, optimizers and checkpointable training state for the TANN
 contract v1, built on `tigr_tensor` (tensors) and `tigr_compute` (execution).
 
@@ -25,13 +34,13 @@ contract v1, built on `tigr_tensor` (tensors) and `tigr_compute` (execution).
 This package is CPU scalar reference code only. It implements no GPU, NPU, SIMD or other
 acceleration and claims none. Explicit `close()` everywhere; no finalizers.
 
-Status: local preview, not released. Import name: `nn`. Depends on `tigr_tensor` and
+Import name: `nn`. Depends on `tigr_tensor` and
 `tigr_compute`; neither imports `nn`.
 
 The local source baseline uses `tigr_tensor@01f3e3e64c05183d729beeefa89dfefe73f54f2a`
 and `tigr_compute@b13ec6f401e4e75c2c034d97be1b844316a8a515`. Plan outputs use
 the public `tensor_snapshot` API and keep a single tensor lifetime. Use the
-pinned checkouts via `--path` until verified release packages are available.
+pinned checkouts via `--path` when testing source changes.
 
 ## Example
 

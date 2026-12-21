@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "tigr_nn",
   "description": "Reverse-mode autograd tape, SGD/AdamW optimizers, gradient clipping and checkpointable RNG/optimizer state on tigr_tensor and tigr_compute.",
   "summary": "CPU scalar reference autograd (add/mul/scale/sum/dot/matmul) verified by finite-difference gradchecks; bit-exact checkpoint resume; no acceleration.",
