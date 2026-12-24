@@ -15,7 +15,7 @@
     "checkpoint",
     "rng"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_nn/releases/download/v0.1.0/tigr_nn-v0.1.0.zip",
@@ -27,6 +27,17 @@
       },
       "toolchain": "DaoMai 0.2.36",
       "baseline_commit": "7f6cb5bff592b091ecede6db08c3596f4bc03de7"
+    },
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr_nn/releases/download/v0.1.1/tigr_nn-v0.1.1.zip",
+      "sha256": "1eb1736e5e0c78a6aa96ea6fb12d96c0f6b26aeb15606622e77e1f5b427f6705",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_tensor": "v0.1.1",
+        "tigr_compute": "v0.1.1"
+      },
+      "toolchain": "DaoMai 0.2.41",
+      "baseline_commit": "9790dbe60f7c08a4aa68e35e5d92ca7c98a57145"
     }
   },
   "imports": [
