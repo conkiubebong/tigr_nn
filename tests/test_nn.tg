@@ -805,9 +805,10 @@ def main() -> None:
     argv: list[str] = sys.argv
     sha: str = ""
     commit: str = ""
-    if len(argv) > 2:
-        sha = argv[1]
-        commit = argv[2]
+    # The evidence is the last two arguments: a native linux-x64 binary's sys.argv has no program name.
+    if len(argv) >= 2:
+        sha = argv[len(argv) - 2]
+        commit = argv[len(argv) - 1]
     test_hand()
     test_matmul_hand()
     test_gradcheck()

@@ -51,8 +51,9 @@ def checkpoint_round(ps: ParamSet, opt: AdamW, rng: Rng) -> int:
 def main() -> None:
     n: int = 10
     argv: list[str] = sys.argv
-    if len(argv) > 1:
-        n = int(argv[1])
+    # The step count is the last argument: a native linux-x64 binary's sys.argv has no program name.
+    if len(argv) > 0 and argv[len(argv) - 1][0] >= "0" and argv[len(argv) - 1][0] <= "9":
+        n = int(argv[len(argv) - 1])
     rng: Rng = Rng(2026)
     ps: ParamSet = ParamSet("ps.leak", "f32")
     w0: list[float] = []

@@ -1,5 +1,5 @@
 # Runs the tigr_nn checks: dependency direction, no finalizers, interpreter, strict native
-# windows-x64 (with the binary's own SHA-256 passed in as probe evidence), leak gate,
+# host x64 (Windows or Linux, with the binary's own SHA-256 passed in as probe evidence), leak gate,
 # optional execution in WSL, and Android build-only gates.
 param(
     [string]$Daomai = 'daomai',
@@ -18,6 +18,11 @@ if ($Compute -eq '') { $Compute = Join-Path $parent 'tigr_compute' }
 $out = Join-Path $root 'out'
 New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
+# The native gates build for and execute on the host: windows-x64, or linux-x64 elsewhere
+# ($env:OS is set only on Windows, in Windows PowerShell 5.1 and pwsh alike).
+$onWindows = $env:OS -eq 'Windows_NT'
+$hostTarget = if ($onWindows) { 'windows-x64' } else { 'linux-x64' }
+$exe = if ($onWindows) { '.exe' } else { '' }
 function Check([string]$name, [bool]$ok) {
     if ($ok) { Write-Host "ok   $name" } else { Write-Host "FAIL $name"; $script:fail++ }
 }
@@ -36,30 +41,50 @@ Check 'no __del__ in nn or tests' ($null -eq $dels)
 & $Daomai run @paths --strict --no-cache tests/test_nn.tg | Out-Host
 Check 'interpreter tests' ($LASTEXITCODE -eq 0)
 
-& $Daomai build tests/test_nn.tg @paths --strict --no-cache -o "$out\test_nn.exe" --target windows-x64 | Out-Host
+$test = Join-Path $out "test_nn$exe"
+& $Daomai build tests/test_nn.tg @paths --strict --no-cache -o $test --target $hostTarget | Out-Host
 Check 'native build' ($LASTEXITCODE -eq 0)
 if ($LASTEXITCODE -ne 0) { exit 1 }
-$sha = (Get-FileHash "$out\test_nn.exe" -Algorithm SHA256).Hash.ToLower()
-Write-Host "test_nn.exe sha256 $sha"
-& "$out\test_nn.exe" $sha $Commit | Tee-Object -FilePath "$out\native_run.txt" | Out-Host
+$sha = (Get-FileHash $test -Algorithm SHA256).Hash.ToLower()
+Write-Host "test_nn$exe sha256 $sha"
+$run = Join-Path $out 'native_run.txt'
+# A binary that fails to start must not inherit the build's exit code.
+$global:LASTEXITCODE = -1
+& $test $sha $Commit | Tee-Object -FilePath $run | Out-Host
 Check 'native tests (with artifact evidence)' ($LASTEXITCODE -eq 0)
-$line = (Select-String -Path "$out\native_run.txt" -Pattern '^GRAD_CLAIM ').Line
-if ($line) { $line.Substring(11) | Set-Content -Encoding ascii "$out\grad-claims-windows-x64.json" }
+$line = (Select-String -Path $run -Pattern '^GRAD_CLAIM ').Line
+$claims = Join-Path $out "grad-claims-$hostTarget.json"
+if ($line) { $line.Substring(11) | Set-Content -Encoding ascii $claims }
 $parsed = $null
-if ($line) { $parsed = (Get-Content "$out\grad-claims-windows-x64.json" -Raw) | ConvertFrom-Json }
+if ($line) { $parsed = (Get-Content $claims -Raw) | ConvertFrom-Json }
 Check 'gradient claim JSON parses and backward is VERIFIED' ($null -ne $parsed -and $parsed.backward.status -eq 'VERIFIED')
 
-& $Daomai build tests/leak_driver.tg @paths --strict --mem-stats --no-cache -o "$out\leak.exe" --target windows-x64 | Out-Host
+$leak = Join-Path $out "leak$exe"
+& $Daomai build tests/leak_driver.tg @paths --strict --mem-stats --no-cache -o $leak --target $hostTarget | Out-Host
 Check 'leak driver build' ($LASTEXITCODE -eq 0)
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $live = @()
+$released = $true
 foreach ($n in 10, 1000) {
-    # The runtime prints the mem line on stderr; cmd merges it into the captured text.
-    $text = (cmd /c "`"$out\leak.exe`" $n 2>&1" | Out-String)
+    $global:LASTEXITCODE = -1
+    if ($onWindows) {
+        # The runtime prints the mem line on stderr; cmd merges it into the captured text.
+        $text = (cmd /c "`"$leak`" $n 2>&1" | Out-String)
+    } else {
+        $text = (& $leak $n | Out-String)
+    }
+    $code = $LASTEXITCODE
     Write-Host $text.Trim()
-    if ($LASTEXITCODE -eq 0 -and $text -match 'live=(\d+)') { $live += [int]$Matches[1] } else { $live += -1 }
+    if ($code -ne 0 -or $text -notmatch 'open_tensors 0 open_buffers 0') { $released = $false }
+    if ($code -eq 0 -and $text -match 'live=(\d+)') { $live += [int]$Matches[1] } else { $live += -1 }
 }
-Check 'leak gate (live blocks equal for 10 and 1000 training steps)' ($live[0] -ge 0 -and $live[0] -eq $live[1])
+Check 'leak driver closes every tensor and buffer after 10 and 1000 rounds' $released
+if ($onWindows) {
+    Check 'leak gate (live blocks equal for 10 and 1000 training steps)' ($live[0] -ge 0 -and $live[0] -eq $live[1])
+} else {
+    # The linux-x64 back end does not implement --mem-stats, so there is no heap block count to compare.
+    Write-Host 'NOT RUN heap block leak gate: it needs --mem-stats, which only windows-x64 binaries implement'
+}
 
 if ($LinuxDistro -ne '') {
     $arch = & wsl -d $LinuxDistro -- uname -m
@@ -79,7 +104,7 @@ if ($LinuxDistro -ne '') {
 if (-not $SkipArm) {
     foreach ($target in 'android-arm64', 'android-armv7') {
         foreach ($entry in 'test_nn', 'leak_driver') {
-            & $Daomai build "tests/$entry.tg" @paths --strict --no-cache --target $target -o "$out\$entry-$target" | Out-Host
+            & $Daomai build "tests/$entry.tg" @paths --strict --no-cache --target $target -o (Join-Path $out "$entry-$target") | Out-Host
             Check "ARM-BUILD-GATE $entry $target" ($LASTEXITCODE -eq 0)
         }
     }

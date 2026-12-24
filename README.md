@@ -87,3 +87,7 @@ that emits gradient claims with its own SHA-256, and a memory gate that compares
 live blocks after 10 and 1,000 training steps. `-LinuxDistro` enables strict
 Linux x64 execution in the specified WSL distro. Android ARM64 and ARMv7 are
 build-only gates. `-SkipArm` runs the x64 gates independently.
+
+On a Linux host the runner builds and executes linux-x64 binaries instead. The heap-block
+leak gate needs `--mem-stats`, which linux-x64 binaries do not implement, so it runs on Windows
+only; on Linux the leak driver still has to exit cleanly with no open tensor or buffer.
