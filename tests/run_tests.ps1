@@ -5,7 +5,7 @@ param(
     [string]$Daomai = 'daomai',
     [string]$Tensor = '',
     [string]$Compute = '',
-    [string]$Commit = 'bbda5f51114ddeaa243a00de9cf9b83ccb71ca17',
+    [string]$Commit = '5f7ce8de068c6b6fd8d987b7be6a6a1393e9342c',
     [string]$RuntimeRoot = '',
     [string]$LinuxDistro = '',
     [switch]$SkipArm
