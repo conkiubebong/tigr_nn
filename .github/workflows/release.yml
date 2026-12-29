@@ -14,5 +14,5 @@ jobs:
   module:
     uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
     with:
-      daomai-release: v0.2.41
+      daomai-release: v0.2.68
       linux-blocking: true
